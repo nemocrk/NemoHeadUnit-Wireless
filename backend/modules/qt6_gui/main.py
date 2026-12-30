@@ -654,7 +654,7 @@ class Qt6GuiModule(BaseBackendModule):
         """Run asyncio loop processing Qt events smoothly."""
         self.log.info("Qt6 GUI Module running...")
 
-        while self._running:
+        while self._running and not getattr(sys, "_nemo_shutdown_requested", None):
             if self.app:
                 self.app.processEvents()
             await asyncio.sleep(0.016)  # ~60 FPS Qt event processing cycle

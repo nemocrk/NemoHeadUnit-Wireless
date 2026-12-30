@@ -359,10 +359,12 @@ def run(argv: list[str] | None = None):
     log.info(f"Starting Web Browser Head Unit Backend Orchestrator (Mode: {mode.upper()})...")
 
     modules = discover_modules()
+    gui_module = next((m for m in modules if m.parent.name == "qt6_gui"), None)
     module_handles: list[ModuleHandle] = []
 
     shutdown_requested = False
     shutdown_reason = "shutdown"
+    sys._nemo_shutdown_requested = None
 
     session_id: str | None = None
     mark_session_clean_exit = None
@@ -378,7 +380,13 @@ def run(argv: list[str] | None = None):
             return
         shutdown_reason = f"signal_{signum}"
         shutdown_requested = True
-        raise KeyboardInterrupt
+        sys._nemo_shutdown_requested = shutdown_reason
+        # Never raise KeyboardInterrupt in multithreading+Qt6 mode: if a signal
+        # arrives inside a PyQt6 C++ virtual override (e.g. eventFilter), PyQt6
+        # turns the exception into qFatal()/SIGABRT (exit 134). qt6_gui's run()
+        # loop polls sys._nemo_shutdown_requested cooperatively every 16 ms.
+        if not (mode == "multithreading" and gui_module):
+            raise KeyboardInterrupt
 
     try:
         signal.signal(signal.SIGINT, _signal_handler)
@@ -456,8 +464,6 @@ def run(argv: list[str] | None = None):
         except Exception:
             pass
         os._exit(0)
-
-    gui_module = next((m for m in modules if m.parent.name == "qt6_gui"), None)
 
     def _run_orchestrator():
         nonlocal shutdown_requested, shutdown_reason
@@ -572,11 +578,12 @@ def run(argv: list[str] | None = None):
         try:
             _run_thread_module(gui_module, "qt6_gui")
         except (KeyboardInterrupt, SystemExit):
-            shutdown_reason = "keyboard_interrupt"
+            if not shutdown_requested:
+                shutdown_reason = "keyboard_interrupt"
         except Exception as exc:
             log.error(f"Error in main GUI thread: {exc}", exc_info=True)
             shutdown_reason = f"error_{exc}"
-        _shutdown(shutdown_reason)
+        _shutdown(sys._nemo_shutdown_requested or shutdown_reason)
     else:
         _run_orchestrator()
 
