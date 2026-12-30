@@ -259,14 +259,23 @@ def test_qt6_gui_boot_diag_bridge_and_actions(app, tmp_path):
             assert mock_toast.called
             assert str(expected_file) in mock_toast.call_args[0][0]
 
-            # Export falls back to tempfile.gettempdir() when Downloads and config exports fail
+            # Export uses Downloads without invoking get_user_config_dir when Downloads is writable
+            dl_home = tmp_path / "good_home"
+            (dl_home / "Downloads").mkdir(parents=True, exist_ok=True)
+            with patch("backend.modules.qt6_gui.main.urllib.request.urlopen", return_value=fake_resp), \
+                 patch("backend.modules.qt6_gui.main.Path.home", return_value=dl_home), \
+                 patch("backend.modules.qt6_gui.main.get_user_config_dir", side_effect=AssertionError("should not be called")), \
+                 patch.object(mod.main_window.toast_widget, "show_toast"):
+                saved_dl = mod._save_boot_export_zip_worker()
+            assert saved_dl == dl_home / "Downloads" / "boot-diag-inc-abc.zip"
+            assert saved_dl.exists()
+
+            # Export falls back to tempfile.gettempdir() when Downloads fails and get_user_config_dir raises OSError
             fallback_tmp = tmp_path / "fallback_tmp"
             fallback_tmp.mkdir(parents=True, exist_ok=True)
-            bad_cfg = tmp_path / "bad_cfg"
-            bad_cfg.write_text("not a dir", encoding="utf-8")
             with patch("backend.modules.qt6_gui.main.urllib.request.urlopen", return_value=fake_resp), \
                  patch("backend.modules.qt6_gui.main.Path.home", return_value=tmp_path / "nohome"), \
-                 patch("backend.modules.qt6_gui.main.get_user_config_dir", return_value=bad_cfg), \
+                 patch("backend.modules.qt6_gui.main.get_user_config_dir", side_effect=OSError("read-only config dir")), \
                  patch("backend.modules.qt6_gui.main.tempfile.gettempdir", return_value=str(fallback_tmp)), \
                  patch.object(mod.main_window.toast_widget, "show_toast"):
                 saved = mod._save_boot_export_zip_worker()

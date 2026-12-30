@@ -1135,15 +1135,16 @@ class Qt6GuiModule(BaseBackendModule):
                 if candidate_name and candidate_name not in (".", ".."):
                     filename = candidate_name
 
-            candidates = [
-                Path.home() / "Downloads",
-                get_user_config_dir() / "exports",
-                Path(tempfile.gettempdir()),
-            ]
+            candidate_factories = (
+                lambda: Path.home() / "Downloads",
+                lambda: get_user_config_dir() / "exports",
+                lambda: Path(tempfile.gettempdir()),
+            )
             saved_path: Optional[Path] = None
             last_err: Optional[Exception] = None
-            for dest_dir in candidates:
+            for make_dir in candidate_factories:
                 try:
+                    dest_dir = make_dir()
                     dest_dir.mkdir(parents=True, exist_ok=True)
                     target = dest_dir / filename
                     target.write_bytes(zip_bytes)
