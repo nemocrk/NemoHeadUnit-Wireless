@@ -1054,6 +1054,8 @@ BAT_SRC_DIR="/usr/src/hp-omni-battery-1.0"
 BAT_REPO_DIR=""
 if [ -f "$SCRIPT_DIR/../../third_party/hp-omni-battery/hp_omni_battery.c" ]; then
     BAT_REPO_DIR="$SCRIPT_DIR/../../third_party/hp-omni-battery"
+elif [ -f "$SCRIPT_DIR/../third_party/hp-omni-battery/hp_omni_battery.c" ]; then
+    BAT_REPO_DIR="$SCRIPT_DIR/../third_party/hp-omni-battery"
 elif [ -f "$SCRIPT_DIR/third_party/hp-omni-battery/hp_omni_battery.c" ]; then
     BAT_REPO_DIR="$SCRIPT_DIR/third_party/hp-omni-battery"
 fi

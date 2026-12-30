@@ -210,6 +210,12 @@ cp -a "${HW_FIXES_SRC}" "${APP_OPT}/hardware_fixes"
 chmod +x "${APP_OPT}/hardware_fixes/run_hardware_fixes.sh"
 find "${APP_OPT}/hardware_fixes" -name 'fix_*.sh' -exec chmod +x {} \;
 
+if [ -d "${REPO_ROOT}/third_party/hp-omni-battery" ]; then
+    log "  Copying third_party/hp-omni-battery/"
+    mkdir -p "${APP_OPT}/third_party"
+    cp -a "${REPO_ROOT}/third_party/hp-omni-battery" "${APP_OPT}/third_party/hp-omni-battery"
+fi
+
 # —— /opt/nemo-headunit/bin/ (launcher wrapper) ——
 mkdir -p "${APP_OPT}/bin"
 log "  Copying launcher script"
