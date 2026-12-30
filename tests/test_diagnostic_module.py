@@ -26,6 +26,204 @@ class TestDiagnosticModule(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(module.priority, 5)
             self.assertEqual(module.path_prefix, "/api/diagnostic")
 
+            cfg = module.get_default_config()
+            self.assertTrue(cfg["boot_diag_enabled"])
+            self.assertEqual(cfg["boot_modal_timeout_sec"], 20)
+            self.assertTrue(cfg["boot_diag_use_privileged_helper"])
+
+            schema = module.get_schema()
+            self.assertIn("boot_diag_enabled", schema)
+            self.assertIn("boot_modal_timeout_sec", schema)
+            self.assertIn("boot_diag_use_privileged_helper", schema)
+
+    async def test_boot_report_dismiss_and_export_routes(self):
+        import io
+        import json
+        import pathlib
+        import tempfile
+        import zipfile
+        from aiohttp.test_utils import make_mocked_request
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("shared.base_module.BusClient"), \
+             patch("modules.diagnostic.boot.sentinel.get_user_config_dir", return_value=pathlib.Path(tmp)), \
+             patch("backend.modules.diagnostic.boot.sentinel.get_user_config_dir", return_value=pathlib.Path(tmp)):
+            module = DiagnosticModule()
+            module.publish = MagicMock()
+            fake_ev = {
+                "platform": "linux",
+                "boot_id": "boot-abc123",
+                "previous_boot_id": "boot-prev",
+                "collected_at": "2026-12-30T16:00:00Z",
+                "privileged_helper_used": False,
+                "os_clean_shutdown": False,
+                "dmi_bios": {},
+                "power_snapshot": {},
+                "sources": [],
+            }
+            with patch("backend.modules.diagnostic.main.collect_evidence", return_value=fake_ev):
+                await module._execute_boot_scan()
+
+            module.publish.assert_any_call(
+                "diagnostic.boot_report_ready",
+                unittest.mock.ANY,
+            )
+
+            resp = await module._handle_get_boot_report(make_mocked_request("GET", "/boot/report"))
+            body = json.loads(resp.body)
+            self.assertTrue(body["ready"])
+            self.assertTrue(body["should_alert"])
+            self.assertFalse(body["dismissed"])
+            inc = body["incident_id"]
+
+            dreq = make_mocked_request("POST", "/boot/dismiss")
+            dreq.json = AsyncMock(return_value={"incident_id": inc})
+            dresp = await module._handle_post_boot_dismiss(dreq)
+            self.assertEqual(dresp.status, 200)
+            module.publish.assert_any_call("diagnostic.boot_report_dismissed", {"incident_id": inc})
+
+            resp2 = await module._handle_get_boot_report(make_mocked_request("GET", "/boot/report"))
+            self.assertTrue(json.loads(resp2.body)["dismissed"])
+
+            zresp = await module._handle_get_boot_export_zip(make_mocked_request("GET", "/boot/export.zip"))
+            self.assertEqual(zresp.status, 200)
+            self.assertEqual(zresp.content_type, "application/zip")
+            self.assertIn("attachment; filename=\"nemo-boot-diag-", zresp.headers.get("Content-Disposition", ""))
+            with zipfile.ZipFile(io.BytesIO(zresp.body)) as zf:
+                self.assertIn("summary.txt", zf.namelist())
+                self.assertIn("report.json", zf.namelist())
+
+    async def test_boot_rescan_not_ready_and_error_paths(self):
+        import json
+        import pathlib
+        import tempfile
+        from aiohttp.test_utils import make_mocked_request
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("shared.base_module.BusClient"), \
+             patch("modules.diagnostic.boot.sentinel.get_user_config_dir", return_value=pathlib.Path(tmp)), \
+             patch("backend.modules.diagnostic.boot.sentinel.get_user_config_dir", return_value=pathlib.Path(tmp)):
+            module = DiagnosticModule()
+
+            # Before scan completes: /boot/report ready=False, /boot/export.zip -> 409
+            r_pending = await module._handle_get_boot_report(make_mocked_request("GET", "/boot/report"))
+            self.assertFalse(json.loads(r_pending.body)["ready"])
+            self.assertEqual(json.loads(r_pending.body)["timeout_sec"], 20)
+
+            z_pending = await module._handle_get_boot_export_zip(make_mocked_request("GET", "/boot/export.zip"))
+            self.assertEqual(z_pending.status, 409)
+
+            # Invalid dismiss requests -> 400
+            bad_json_req = make_mocked_request("POST", "/boot/dismiss")
+            bad_json_req.json = AsyncMock(side_effect=ValueError("bad json"))
+            self.assertEqual((await module._handle_post_boot_dismiss(bad_json_req)).status, 400)
+
+            missing_id_req = make_mocked_request("POST", "/boot/dismiss")
+            missing_id_req.json = AsyncMock(return_value={"incident_id": "   "})
+            self.assertEqual((await module._handle_post_boot_dismiss(missing_id_req)).status, 400)
+
+            # /boot/rescan starts task (202), returns 409 while active
+            gate = asyncio.Event()
+
+            def _slow_collect(use_helper=True):
+                return {
+                    "platform": "linux",
+                    "boot_id": "boot-rescan",
+                    "previous_boot_id": "boot-prev",
+                    "collected_at": "2026-12-30T16:00:00Z",
+                    "privileged_helper_used": False,
+                    "os_clean_shutdown": True,
+                    "dmi_bios": {},
+                    "power_snapshot": {},
+                    "sources": [],
+                }
+
+            async def _blocked_to_thread(fn, *args, **kwargs):
+                await gate.wait()
+                return fn(*args, **kwargs)
+
+            with patch("backend.modules.diagnostic.main.collect_evidence", side_effect=_slow_collect), \
+                 patch("backend.modules.diagnostic.main.asyncio.to_thread", side_effect=_blocked_to_thread):
+                res1 = await module._handle_post_boot_rescan(make_mocked_request("POST", "/boot/rescan"))
+                self.assertEqual(res1.status, 202)
+                self.assertEqual(json.loads(res1.body)["status"], "started")
+
+                res2 = await module._handle_post_boot_rescan(make_mocked_request("POST", "/boot/rescan"))
+                self.assertEqual(res2.status, 409)
+                self.assertEqual(json.loads(res2.body)["status"], "busy")
+
+                gate.set()
+                await module._boot_scan_task
+
+    async def test_boot_ws_broadcasts_and_teardown_cancellation(self):
+        import json
+        import pathlib
+        import tempfile
+        from aiohttp.test_utils import make_mocked_request
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("shared.base_module.BusClient"), \
+             patch("modules.diagnostic.boot.sentinel.get_user_config_dir", return_value=pathlib.Path(tmp)), \
+             patch("backend.modules.diagnostic.boot.sentinel.get_user_config_dir", return_value=pathlib.Path(tmp)):
+            module = DiagnosticModule()
+            module.publish = MagicMock()
+            mock_ws = AsyncMock()
+            module.ws_clients.add(mock_ws)
+
+            fake_ev = {
+                "platform": "linux",
+                "boot_id": "boot-ws",
+                "previous_boot_id": None,
+                "collected_at": "2026-12-30T16:00:00Z",
+                "privileged_helper_used": False,
+                "os_clean_shutdown": False,
+                "dmi_bios": {},
+                "power_snapshot": {},
+                "sources": [],
+            }
+            with patch("backend.modules.diagnostic.main.collect_evidence", return_value=fake_ev):
+                await module._execute_boot_scan()
+
+            ws_msgs = [json.loads(call.args[0]) for call in mock_ws.send_str.call_args_list]
+            self.assertTrue(any(m.get("type") == "boot_report_ready" and m.get("ready") is True for m in ws_msgs))
+
+            # Verify dismiss broadcasts boot_report_dismissed over WS
+            mock_ws.send_str.reset_mock()
+            dreq = make_mocked_request("POST", "/boot/dismiss")
+            dreq.json = AsyncMock(return_value={"incident_id": module._boot_report["incident_id"]})
+            await module._handle_post_boot_dismiss(dreq)
+            dismiss_msgs = [json.loads(call.args[0]) for call in mock_ws.send_str.call_args_list]
+            self.assertTrue(any(
+                m.get("type") == "boot_report_dismissed"
+                and m.get("incident_id") == module._boot_report["incident_id"]
+                for m in dismiss_msgs
+            ))
+
+            # Verify _handle_ws initial_status includes boot_report
+            fake_ws = MagicMock()
+            fake_ws.prepare = AsyncMock()
+            fake_ws.send_str = AsyncMock()
+            fake_ws.__aiter__ = lambda self_ws: self_ws
+            fake_ws.__anext__ = AsyncMock(side_effect=StopAsyncIteration)
+            with patch("backend.modules.diagnostic.main.web.WebSocketResponse", return_value=fake_ws):
+                await module._handle_ws(make_mocked_request("GET", "/ws"))
+            init_msg = json.loads(fake_ws.send_str.call_args.args[0])
+            self.assertEqual(init_msg["type"], "initial_status")
+            self.assertTrue(init_msg["boot_report"]["ready"])
+            self.assertTrue(init_msg["boot_report"]["dismissed"])
+
+            # Verify setup() schedules scan task and teardown() cancels it
+            module2 = DiagnosticModule()
+            module2.config["boot_diag_enabled"] = False
+            await module2.setup()
+            self.assertIsNone(module2._boot_scan_task)
+
+            mock_scan_task = MagicMock()
+            mock_scan_task.done.return_value = False
+            module2._boot_scan_task = mock_scan_task
+            await module2.teardown()
+            mock_scan_task.cancel.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

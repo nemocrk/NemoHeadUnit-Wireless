@@ -23,6 +23,10 @@ from modules.diagnostic.synthetic_media import (
     generate_reference_adts_aac,
     generate_synthetic_h264_frame,
 )
+from modules.diagnostic.boot.analyzer import analyze
+from modules.diagnostic.boot.collectors import collect_evidence
+from modules.diagnostic.boot.exporter import build_diagnostic_zip, build_export_filename
+from modules.diagnostic.boot.sentinel import dismiss_incident, load_state, record_boot_summary
 
 
 class DiagnosticModule(BaseBackendModule):
@@ -37,12 +41,18 @@ class DiagnosticModule(BaseBackendModule):
         self._test_task: Optional[asyncio.Task] = None
         self._last_metrics: Dict[str, Any] = {}
         self._mic_level_history: list = []
+        self._boot_report: Optional[dict] = None
+        self._boot_evidence: Optional[dict] = None
+        self._boot_scan_task: Optional[asyncio.Task] = None
 
     def get_default_config(self) -> dict[str, Any]:
         return {
             "default_tone_freq": 440,
             "default_tone_duration_ms": 2000,
             "benchmark_fps": 30,
+            "boot_diag_enabled": True,
+            "boot_modal_timeout_sec": 20,
+            "boot_diag_use_privileged_helper": True,
         }
 
     def get_schema(self) -> dict[str, Any]:
@@ -50,6 +60,9 @@ class DiagnosticModule(BaseBackendModule):
             "default_tone_freq": field_int(default=440, min=100, max=10000),
             "default_tone_duration_ms": field_int(default=2000, min=200, max=10000),
             "benchmark_fps": field_int(default=30, min=15, max=60),
+            "boot_diag_enabled": field_bool(default=True),
+            "boot_modal_timeout_sec": field_int(default=20, min=5, max=120),
+            "boot_diag_use_privileged_helper": field_bool(default=True),
         }
 
     async def setup(self) -> None:
@@ -58,6 +71,10 @@ class DiagnosticModule(BaseBackendModule):
         self.add_http_route("GET", "/capabilities", self._handle_get_capabilities)
         self.add_http_route("POST", "/run", self._handle_post_run)
         self.add_http_route("POST", "/stop", self._handle_post_stop)
+        self.add_http_route("GET", "/boot/report", self._handle_get_boot_report)
+        self.add_http_route("POST", "/boot/dismiss", self._handle_post_boot_dismiss)
+        self.add_http_route("POST", "/boot/rescan", self._handle_post_boot_rescan)
+        self.add_http_route("GET", "/boot/export.zip", self._handle_get_boot_export_zip)
         self.add_ws_route("/ws", self._handle_ws)
 
         # Subscribe to bus events
@@ -65,6 +82,9 @@ class DiagnosticModule(BaseBackendModule):
         self.subscribe("media.audio.mic_shm", self._on_mic_audio)
         self.subscribe("media.audio.sink_changed", self._on_sink_changed)
         self.subscribe("media.video.transport_active", self._on_video_transport_active)
+
+        if self.config.get("boot_diag_enabled", True):
+            self._boot_scan_task = asyncio.create_task(self._execute_boot_scan())
 
     async def run(self) -> None:
         self.log.info("Diagnostic Module active on /api/diagnostic")
@@ -74,6 +94,8 @@ class DiagnosticModule(BaseBackendModule):
     async def teardown(self) -> None:
         if self._test_task and not self._test_task.done():
             self._test_task.cancel()
+        if self._boot_scan_task and not self._boot_scan_task.done():
+            self._boot_scan_task.cancel()
         for ws in list(self.ws_clients):
             try:
                 await ws.close()
@@ -174,6 +196,97 @@ class DiagnosticModule(BaseBackendModule):
         self._active_test = None
         await self._broadcast_ws({"type": "test_stopped", "test_type": stopped_test})
         return web.json_response({"status": "stopped", "test_type": stopped_test})
+
+    # ------------------------------------------------------------------
+    # Boot & Crash Diagnostic Endpoints & Runner
+    # ------------------------------------------------------------------
+
+    def _build_boot_report_payload(self) -> dict:
+        timeout_sec = int(self.config.get("boot_modal_timeout_sec", 20))
+        if self._boot_report is None:
+            return {"ready": False, "timeout_sec": timeout_sec}
+        state = load_state()
+        inc_id = self._boot_report.get("incident_id", "")
+        dismissed = inc_id in state.get("dismissed_incident_ids", [])
+        return {
+            "ready": True,
+            "should_alert": bool(self._boot_report.get("should_alert", False)),
+            "dismissed": dismissed,
+            "incident_id": inc_id,
+            "timeout_sec": timeout_sec,
+            "report": self._boot_report,
+        }
+
+    async def _execute_boot_scan(self) -> None:
+        try:
+            use_helper = bool(self.config.get("boot_diag_use_privileged_helper", True))
+            evidence = await asyncio.to_thread(collect_evidence, use_helper)
+            state = load_state()
+            last_session = state.get("last_session")
+            report = analyze(evidence, last_session, state.get("recent_boots", []))
+
+            history_key = (
+                evidence.get("previous_boot_id")
+                or (last_session.get("boot_id") if isinstance(last_session, dict) else None)
+                or report["boot_id"]
+            )
+            record_boot_summary(
+                str(history_key),
+                report["os_clean_shutdown"],
+                report["app_clean_exit"],
+                report["status"],
+            )
+
+            self._boot_evidence = evidence
+            self._boot_report = report
+            payload = self._build_boot_report_payload()
+            self.publish("diagnostic.boot_report_ready", payload)
+            await self._broadcast_ws({"type": "boot_report_ready", **payload})
+            self.log.info(
+                f"Boot diagnostic scan complete: status={report['status']} "
+                f"should_alert={report['should_alert']} helper={report['privileged_helper_used']}"
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.log.error(f"Boot diagnostic scan failed: {exc}", exc_info=True)
+
+    async def _handle_get_boot_report(self, request: web.Request) -> web.Response:
+        return web.json_response(self._build_boot_report_payload())
+
+    async def _handle_post_boot_dismiss(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        incident_id = str(body.get("incident_id") or "").strip()
+        if not incident_id:
+            return web.json_response({"status": "error", "message": "Missing incident_id"}, status=400)
+        dismiss_incident(incident_id)
+        event = {"incident_id": incident_id}
+        self.publish("diagnostic.boot_report_dismissed", event)
+        await self._broadcast_ws({"type": "boot_report_dismissed", **event})
+        return web.json_response({"status": "ok", "dismissed": True, "incident_id": incident_id})
+
+    async def _handle_post_boot_rescan(self, request: web.Request) -> web.Response:
+        if self._boot_scan_task and not self._boot_scan_task.done():
+            return web.json_response({"status": "busy"}, status=409)
+        self._boot_scan_task = asyncio.create_task(self._execute_boot_scan())
+        return web.json_response({"status": "started"}, status=202)
+
+    async def _handle_get_boot_export_zip(self, request: web.Request) -> web.Response:
+        if self._boot_report is None or self._boot_evidence is None:
+            return web.json_response({"status": "error", "message": "Boot diagnostic scan not ready"}, status=409)
+        state = load_state()
+        zip_bytes = await asyncio.to_thread(build_diagnostic_zip, self._boot_report, self._boot_evidence, state)
+        filename = build_export_filename(self._boot_report)
+        return web.Response(
+            body=zip_bytes,
+            content_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     # ------------------------------------------------------------------
     # Test Execution Coordinator
@@ -344,6 +457,7 @@ class DiagnosticModule(BaseBackendModule):
             "type": "initial_status",
             "active_test": self._active_test,
             "last_metrics": self._last_metrics,
+            "boot_report": self._build_boot_report_payload(),
         }))
 
         try:
