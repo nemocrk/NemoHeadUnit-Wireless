@@ -107,12 +107,22 @@ export class DiagnosticWidget {
                 this.log('Boot diagnostic report is not ready yet.');
             }
         });
-        document.getElementById('btn-boot-rescan')?.addEventListener('click', () => {
+        document.getElementById('btn-boot-rescan')?.addEventListener('click', async () => {
+            if (!this.bootDiag) return;
             this.log('Triggering boot diagnostic rescan...');
-            this.bootDiag?.rescan();
+            const result = await this.bootDiag.rescan();
+            if (result?.ok) {
+                this.log('Boot diagnostic rescan started.');
+            } else if (result?.busy) {
+                this.log('Boot diagnostic scan already in progress.');
+            } else {
+                this.log(`Boot diagnostic rescan failed: ${result?.error || 'Unknown error'}`);
+            }
         });
         document.getElementById('btn-boot-export')?.addEventListener('click', () => {
-            this.bootDiag?.exportZip();
+            if (!this.bootDiag || this.bootDiag.exportZip() === false) {
+                this.log('Boot diagnostic scan not ready yet.');
+            }
         });
         document.getElementById('btn-diag-pcm440')?.addEventListener('click', () => {
             this.runTest('audio_pcm', { tone_hz: 440, duration_ms: 1500 });

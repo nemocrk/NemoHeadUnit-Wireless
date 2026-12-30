@@ -236,17 +236,30 @@ export class BootDiagnosticController {
 
     async rescan() {
         try {
-            await fetch('/api/diagnostic/boot/rescan', { method: 'POST' });
-        } catch (_err) {}
+            const res = await fetch('/api/diagnostic/boot/rescan', { method: 'POST' });
+            if (res.ok) {
+                return { ok: true, status: res.status };
+            }
+            if (res.status === 409) {
+                return { ok: false, busy: true, status: 409 };
+            }
+            return { ok: false, status: res.status, error: `HTTP ${res.status}` };
+        } catch (err) {
+            return { ok: false, error: err?.message || 'Network error' };
+        }
     }
 
     exportZip() {
+        if (!this.payload?.ready) {
+            return false;
+        }
         const a = document.createElement('a');
         a.href = '/api/diagnostic/boot/export.zip';
         a.download = '';
         document.body.appendChild(a);
         a.click();
         a.remove();
+        return true;
     }
 
     renderDrawerCard(_containerEl) {
