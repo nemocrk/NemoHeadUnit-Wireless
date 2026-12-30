@@ -14,8 +14,6 @@ Exposes REST API endpoints at `/api/config`:
 """
 
 import asyncio
-import os
-import sys
 from pathlib import Path
 from typing import Any, Dict
 
@@ -30,23 +28,7 @@ from shared.config_schema import (
     schema_to_dict,
     validate_value,
 )
-
-
-def get_user_config_dir() -> Path:
-    """Returns cross-platform OS standard user configuration directory."""
-    if "NEMO_CONFIG_DIR" in os.environ:
-        path = Path(os.environ["NEMO_CONFIG_DIR"])
-    elif sys.platform == "win32":
-        appdata = os.environ.get("APPDATA")
-        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
-        path = base / "NemoHeadUnit-Wireless"
-    else:
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        base = Path(xdg) if xdg else Path.home() / ".config"
-        path = base / "NemoHeadUnit-Wireless"
-
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+from shared.paths import get_user_config_dir
 
 
 class ConfigManagerModule(BaseBackendModule):
