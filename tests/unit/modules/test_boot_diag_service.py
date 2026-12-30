@@ -372,3 +372,85 @@ def test_real_run_cmd_journal_boots_large_json_not_sliced_and_tail_recovery(tmp_
     assert len(recovered) >= 18
     assert recovered[-2]["boot_id"] == f"{18:032x}"
     assert mod._recover_json_objects_tail("Z" * 1000) == []
+
+
+def test_wtmp_unclean_behind_old_shutdown_and_syslog_symlink_continue(tmp_path):
+    mod = _load_service_module()
+    assert mod._infer_wtmp_clean_shutdown(
+        "reboot   system boot  6.6  Wed Dec 30 12:00\n"
+        "reboot   system boot  6.6  Wed Dec 30 11:00\n"
+        "shutdown system down  6.6  Wed Dec 30 10:00\n"
+    ) is False
+
+    real_target = tmp_path / "secret.log"
+    real_target.write_text("SECRET_TARGET\n", encoding="utf-8")
+    kern_link = tmp_path / "kern.log.1"
+    kern_link.symlink_to(real_target)
+    syslog_file = tmp_path / "syslog.1"
+    syslog_file.write_text("SYSLOG_SAFE\n", encoding="utf-8")
+    missing = tmp_path / "missing"
+    orig_path = mod.Path
+
+    def fake_path(arg):
+        s = str(arg)
+        mapping = {
+            "/proc/sys/kernel/random/boot_id": missing,
+            "/var/log/journal": missing,
+            "/var/log/kern.log.1": kern_link,
+            "/var/log/syslog.1": syslog_file,
+            "/sys/fs/pstore": missing,
+            "/sys/firmware/acpi/tables/BERT": missing,
+            "/sys/firmware/efi/efivars": missing,
+            "/sys/class/power_supply": missing,
+            "/sys/class/dmi/id": missing,
+        }
+        return mapping.get(s, orig_path(arg))
+
+    def fake_run_cmd(cmd, timeout=10.0, **_kwargs):
+        if cmd[:2] == ["last", "-x"]:
+            return 0, "reboot   system boot  6.6\nreboot   system boot  6.6\nshutdown system down  6.6\n", ""
+        return 1, "", "unavailable"
+
+    with patch.object(mod, "Path", side_effect=fake_path), \
+         patch.object(mod, "_run_cmd", side_effect=fake_run_cmd), \
+         patch.object(mod.shutil, "which", return_value=None):
+        ev = mod.collect_boot_evidence()
+
+    smap = {s["name"]: s for s in ev["sources"]}
+    assert ev["os_clean_shutdown"] is False
+    assert smap["syslog_fallback"]["status"] == "ok"
+    assert "SYSLOG_SAFE" in smap["syslog_fallback"]["data"]
+    assert "SECRET_TARGET" not in smap["syslog_fallback"]["data"]
+
+
+def test_dbus_exports_object_before_bus_name_and_selector_failure_cleans_proc():
+    import dbus
+    import dbus.service
+    from gi.repository import GLib
+
+    mod = _load_service_module()
+    order = []
+
+    class DummyBase:
+        def __init__(self, *args, **kwargs):
+            order.append("object")
+
+    def fake_bus_name(*args, **kwargs):
+        order.append("bus_name")
+        return MagicMock()
+
+    with patch.object(dbus, "SystemBus", return_value=MagicMock()), \
+         patch.object(dbus.service, "BusName", side_effect=fake_bus_name), \
+         patch.object(dbus.service, "Object", DummyBase), \
+         patch.object(GLib, "MainLoop", return_value=MagicMock()), \
+         patch.object(mod.signal, "signal"):
+        mod.main()
+
+    assert order == ["object", "bus_name"]
+
+    with patch.object(mod.selectors, "DefaultSelector", side_effect=OSError("emfile")), \
+         patch.object(mod, "_terminate_proc") as mock_term:
+        rc, _out, err = mod._run_cmd([sys.executable, "-c", "import time; time.sleep(5)"], timeout=2.0)
+    assert rc == 1
+    assert "emfile" in err
+    mock_term.assert_called_once()

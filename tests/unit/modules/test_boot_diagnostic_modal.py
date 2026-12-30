@@ -326,3 +326,49 @@ def test_qt6_gui_boot_diag_bridge_and_actions(app, tmp_path):
             assert urls["http://127.0.0.1:8000/api/diagnostic/boot/rescan"][3] is False
         finally:
             mod.main_window.close()
+
+
+def test_modal_confidence_none_and_unclean_os_badge_fallback(app):
+    modal = BootDiagnosticModalWidget()
+    payload = {
+        "ready": True,
+        "should_alert": True,
+        "dismissed": False,
+        "incident_id": "inc-fallback",
+        "timeout_sec": 5,
+        "report": {
+            "status": "unclean_os",
+            "summary": "Unclean shutdown without alerting finding.",
+            "findings": [{"severity": "info", "confidence": None, "title": "Info Only"}],
+            "sources": [],
+        },
+    }
+    modal.show_report(payload, auto_dismiss=False)
+    assert modal.severity_badge.text() == "CRITICAL"
+    assert modal.title_label.text() == "Info Only"
+    assert "%" not in modal.title_label.text()
+    assert modal.details_panel.minimumHeight() == 80
+    assert modal.details_panel.maximumHeight() == 160
+
+
+def test_qt6_rescan_logs_non_409_http_error_and_guards_toast_runtime_error():
+    import urllib.error
+    from backend.modules.qt6_gui.main import Qt6GuiModule
+
+    with patch("shared.base_module.ConfigClient"), patch("shared.base_module.BusClient"):
+        mod = Qt6GuiModule()
+        mod.log = MagicMock()
+        mod.main_window = MagicMock()
+        mod.main_window.toast_widget.show_toast.side_effect = RuntimeError("widget deleted")
+        err = urllib.error.HTTPError(
+            "http://127.0.0.1:8000/api/diagnostic/boot/rescan",
+            500,
+            "Internal Server Error",
+            hdrs=None,
+            fp=None,
+        )
+        with patch("backend.modules.qt6_gui.main.urllib.request.urlopen", side_effect=err):
+            t = mod._on_boot_rescan_requested()
+            t.join(timeout=2.0)
+        mod.log.warning.assert_called_once()
+        assert "500" in mod.log.warning.call_args[0][0]

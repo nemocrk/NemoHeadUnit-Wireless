@@ -7,8 +7,9 @@ from pathlib import Path
 
 def get_user_config_dir() -> Path:
     """Return cross-platform OS standard user configuration directory, creating it if absent."""
-    if "NEMO_CONFIG_DIR" in os.environ:
-        path = Path(os.environ["NEMO_CONFIG_DIR"])
+    cfg_env = os.environ.get("NEMO_CONFIG_DIR", "").strip()
+    if cfg_env:
+        path = Path(cfg_env)
     elif sys.platform == "win32":
         appdata = os.environ.get("APPDATA")
         base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"

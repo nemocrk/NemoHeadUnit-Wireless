@@ -14,12 +14,19 @@ pytestmark = pytest.mark.unit
 
 
 def test_redact_secrets_scrubs_psk_passwords_and_bearer_tokens():
-    sample = "wpa_passphrase=supersecret\npsk=123456\npassword=\"hunter2\"\nAuthorization: Bearer abc.def.ghi"
+    sample = (
+        "wpa_passphrase=supersecret\n"
+        "psk=123456\n"
+        "password=\"hunter2\"\n"
+        "Authorization: Bearer abc.def.ghi\n"
+        "Authorization: Bearer ab+cd/ef=="
+    )
     cleaned = redact_secrets(sample)
     assert "supersecret" not in cleaned
     assert "123456" not in cleaned
     assert "hunter2" not in cleaned
     assert "abc.def.ghi" not in cleaned
+    assert "ab+cd/ef==" not in cleaned
     assert "[REDACTED]" in cleaned
 
 
@@ -112,4 +119,20 @@ def test_build_diagnostic_zip_preserves_valid_json_when_redacting_secrets():
         assert parsed_events == [{"msg": "psk=[REDACTED]"}]
         assert "tok.123" not in zf.read("sources/source.txt").decode("utf-8")
         assert "xyz" not in zf.read("sources/pstore/pstore_entry").decode("utf-8")
+
+
+def test_build_diagnostic_zip_base64_validate_rejects_corrupt_chars():
+    evidence = {
+        "sources": [
+            {
+                "name": "acpi_bert",
+                "status": "ok",
+                "content_type": "json",
+                "data": {"signature": "BERT", "raw_data_length": 4, "raw_b64": "QkVS!A=="},
+            },
+        ]
+    }
+    blob = build_diagnostic_zip({"status": "clean"}, evidence)
+    with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
+        assert "sources/acpi_BERT.bin" not in zf.namelist()
 

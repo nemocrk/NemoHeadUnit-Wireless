@@ -29,3 +29,12 @@ def test_get_user_config_dir_windows_appdata(monkeypatch, tmp_path):
     result = get_user_config_dir()
     assert result == tmp_path / "NemoHeadUnit-Wireless"
     assert result.is_dir()
+
+
+def test_get_user_config_dir_ignores_empty_env_override(monkeypatch, tmp_path):
+    monkeypatch.setenv("NEMO_CONFIG_DIR", "   ")
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    result = get_user_config_dir()
+    assert result == tmp_path / "NemoHeadUnit-Wireless"
+    assert result.is_dir()

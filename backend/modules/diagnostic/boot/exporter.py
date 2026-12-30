@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)(wpa_passphrase|passphrase|psk|password)\s*=\s*(?:\"[^\"]*\"|'[^']*'|\S+)"), r"\1=[REDACTED]"),
-    (re.compile(r"(?i)(Authorization:\s*Bearer\s+)[A-Za-z0-9._\-]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(Authorization:\s*Bearer\s+)[A-Za-z0-9._\-+/=]+"), r"\1[REDACTED]"),
 )
 
 
@@ -112,7 +112,7 @@ def build_diagnostic_zip(report: dict, evidence: dict, state_snapshot: Optional[
                 raw_b64 = data.get("raw_b64")
                 if isinstance(raw_b64, str) and raw_b64:
                     try:
-                        zf.writestr("sources/acpi_BERT.bin", base64.b64decode(raw_b64))
+                        zf.writestr("sources/acpi_BERT.bin", base64.b64decode(raw_b64, validate=True))
                     except (binascii.Error, ValueError):
                         pass
             elif src.get("content_type") == "json" or isinstance(data, (dict, list)):

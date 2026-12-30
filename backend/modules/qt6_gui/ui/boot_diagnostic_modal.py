@@ -98,8 +98,8 @@ class BootDiagnosticModalWidget(QFrame):
         # Collapsible raw details
         self.details_panel = QTextEdit(self.card)
         self.details_panel.setReadOnly(True)
-        self.details_panel.setMinimumHeight(140)
-        self.details_panel.setMaximumHeight(220)
+        self.details_panel.setMinimumHeight(80)
+        self.details_panel.setMaximumHeight(160)
         self.details_panel.setStyleSheet("""
             QTextEdit {
                 background-color: #0d1117;
@@ -169,7 +169,15 @@ class BootDiagnosticModalWidget(QFrame):
         top = alerting[0] if alerting else (findings[0] if findings else None)
 
         self._incident_id = str(payload.get("incident_id") or report.get("incident_id") or "")
-        severity = (top or {}).get("severity", "info")
+        severity = (top or {}).get("severity")
+        if severity not in ("critical", "warning"):
+            status = report.get("status")
+            if status == "unclean_os":
+                severity = "critical"
+            elif status in ("unclean_app", "anomaly"):
+                severity = "warning"
+            else:
+                severity = "info"
         if severity == "critical":
             self.severity_badge.setText("CRITICAL")
             self.severity_badge.setStyleSheet("background-color: #f85149; color: #ffffff; font-weight: 800; font-size: 11px; padding: 4px 8px; border-radius: 6px;")
@@ -180,7 +188,7 @@ class BootDiagnosticModalWidget(QFrame):
             self.severity_badge.setText("HEALTHY")
             self.severity_badge.setStyleSheet("background-color: #3fb950; color: #0d1117; font-weight: 800; font-size: 11px; padding: 4px 8px; border-radius: 6px;")
 
-        conf_pct = f" ({int(round(float(top['confidence']) * 100))}%)" if top and "confidence" in top else ""
+        conf_pct = f" ({int(round(float(top['confidence']) * 100))}%)" if top and top.get("confidence") is not None else ""
         self.title_label.setText(f"{top['title']}{conf_pct}" if top else "Boot Health OK")
         self.summary_label.setText(report.get("summary") or "")
 

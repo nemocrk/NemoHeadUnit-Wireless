@@ -180,3 +180,34 @@ def test_coredump_and_efi_vars_and_non_app_oom():
     assert by_id["app_unclean_exit"]["severity"] == "warning"
     assert by_id["oom_kill"]["severity"] == "warning"
 
+
+def test_whea_uncorrected_stays_critical_and_6005_cuts_off_prior_boot():
+    ev_uncorr = _base_evidence(
+        platform="win32",
+        os_clean_shutdown=True,
+        sources=[
+            _src("win_system_events", [
+                {"id": 6005, "provider": "EventLog", "message": "Event log service started"},
+                {"id": 18, "provider": "Microsoft-Windows-WHEA-Logger", "message": "Uncorrected hardware error occurred"},
+                {"id": 6005, "provider": "EventLog", "message": "Previous boot start"},
+                {"id": 1001, "provider": "Microsoft-Windows-WER-SystemErrorReporting", "message": "Old BSOD"},
+            ], content_type="json"),
+        ],
+    )
+    rep = analyze(ev_uncorr, {"session_id": "s1", "clean_exit": True}, [])
+    by_id = {f["rule_id"]: f for f in rep["findings"]}
+    assert by_id["hardware_firmware_error"]["severity"] == "critical"
+    assert "kernel_panic_or_bsod" not in by_id
+
+
+def test_sources_none_and_non_numeric_battery_capacity_are_safe():
+    ev = _base_evidence(
+        os_clean_shutdown=False,
+        power_snapshot={"has_battery": True, "capacity": True, "ac_online": False, "status": "Discharging"},
+        sources=None,
+    )
+    rep = analyze(ev, {"session_id": "s1", "clean_exit": True}, [])
+    assert rep["status"] == "unclean_os"
+    assert rep["sources"] == []
+    assert "battery is critically low" not in rep["summary"].lower()
+

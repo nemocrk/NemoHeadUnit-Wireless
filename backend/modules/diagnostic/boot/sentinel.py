@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +19,7 @@ except ImportError:
 STATE_FILENAME = "boot_diag_state.json"
 MAX_DISMISSED = 20
 MAX_RECENT_BOOTS = 10
+_STATE_LOCK = threading.Lock()
 
 
 def _now_iso() -> str:
@@ -116,19 +118,20 @@ def _save_state(state: dict, config_dir: Optional[Path] = None) -> None:
 
 def mark_session_started(boot_id: Optional[str] = None, config_dir: Optional[Path] = None) -> dict:
     """Record a new active session as unclean until clean exit is marked."""
-    state = load_state(config_dir)
-    if isinstance(state.get("active_session"), dict):
-        state["last_session"] = state["active_session"]
-    session = {
-        "session_id": str(uuid.uuid4()),
-        "boot_id": boot_id if boot_id is not None else read_current_boot_id(),
-        "started_at": _now_iso(),
-        "clean_exit": False,
-        "exit_reason": None,
-    }
-    state["active_session"] = session
-    _save_state(state, config_dir)
-    return session
+    with _STATE_LOCK:
+        state = load_state(config_dir)
+        if isinstance(state.get("active_session"), dict):
+            state["last_session"] = state["active_session"]
+        session = {
+            "session_id": str(uuid.uuid4()),
+            "boot_id": boot_id if boot_id is not None else read_current_boot_id(),
+            "started_at": _now_iso(),
+            "clean_exit": False,
+            "exit_reason": None,
+        }
+        state["active_session"] = session
+        _save_state(state, config_dir)
+        return session
 
 
 def mark_session_clean_exit(
@@ -137,23 +140,25 @@ def mark_session_clean_exit(
     config_dir: Optional[Path] = None,
 ) -> None:
     """Update active_session exit status; reasons starting with 'error_' stay unclean."""
-    state = load_state(config_dir)
-    active = state.get("active_session")
-    if isinstance(active, dict) and active.get("session_id") == session_id:
-        active["clean_exit"] = not str(reason).startswith("error_")
-        active["exit_reason"] = str(reason)
-        active["exited_at"] = _now_iso()
-        _save_state(state, config_dir)
+    with _STATE_LOCK:
+        state = load_state(config_dir)
+        active = state.get("active_session")
+        if isinstance(active, dict) and active.get("session_id") == session_id:
+            active["clean_exit"] = not str(reason).startswith("error_")
+            active["exit_reason"] = str(reason)
+            active["exited_at"] = _now_iso()
+            _save_state(state, config_dir)
 
 
 def dismiss_incident(incident_id: str, config_dir: Optional[Path] = None) -> list[str]:
     """Append an incident ID to the dismissed list, deduplicated and capped."""
-    state = load_state(config_dir)
-    ids = [x for x in state["dismissed_incident_ids"] if x != incident_id]
-    ids.append(incident_id)
-    state["dismissed_incident_ids"] = ids[-MAX_DISMISSED:]
-    _save_state(state, config_dir)
-    return state["dismissed_incident_ids"]
+    with _STATE_LOCK:
+        state = load_state(config_dir)
+        ids = [x for x in state["dismissed_incident_ids"] if x != incident_id]
+        ids.append(incident_id)
+        state["dismissed_incident_ids"] = ids[-MAX_DISMISSED:]
+        _save_state(state, config_dir)
+        return state["dismissed_incident_ids"]
 
 
 def record_boot_summary(
@@ -164,15 +169,16 @@ def record_boot_summary(
     config_dir: Optional[Path] = None,
 ) -> list[dict]:
     """Record or update a boot summary entry, deduplicated by boot_id and capped."""
-    state = load_state(config_dir)
-    boots = [b for b in state["recent_boots"] if b.get("boot_id") != boot_id]
-    boots.append({
-        "boot_id": boot_id,
-        "recorded_at": _now_iso(),
-        "os_clean_shutdown": os_clean_shutdown,
-        "app_clean_exit": app_clean_exit,
-        "status": status,
-    })
-    state["recent_boots"] = boots[-MAX_RECENT_BOOTS:]
-    _save_state(state, config_dir)
-    return state["recent_boots"]
+    with _STATE_LOCK:
+        state = load_state(config_dir)
+        boots = [b for b in state["recent_boots"] if b.get("boot_id") != boot_id]
+        boots.append({
+            "boot_id": boot_id,
+            "recorded_at": _now_iso(),
+            "os_clean_shutdown": os_clean_shutdown,
+            "app_clean_exit": app_clean_exit,
+            "status": status,
+        })
+        state["recent_boots"] = boots[-MAX_RECENT_BOOTS:]
+        _save_state(state, config_dir)
+        return state["recent_boots"]

@@ -201,13 +201,13 @@ class DiagnosticModule(BaseBackendModule):
     # Boot & Crash Diagnostic Endpoints & Runner
     # ------------------------------------------------------------------
 
-    def _build_boot_report_payload(self) -> dict:
+    def _build_boot_report_payload(self, state: Optional[dict] = None) -> dict:
         timeout_sec = int(self.config.get("boot_modal_timeout_sec", 20))
         if self._boot_report is None:
             return {"ready": False, "timeout_sec": timeout_sec}
-        state = load_state()
+        loaded_state = state if state is not None else load_state()
         inc_id = self._boot_report.get("incident_id", "")
-        dismissed = inc_id in state.get("dismissed_incident_ids", [])
+        dismissed = inc_id in loaded_state.get("dismissed_incident_ids", [])
         return {
             "ready": True,
             "should_alert": bool(self._boot_report.get("should_alert", False)),
@@ -221,17 +221,23 @@ class DiagnosticModule(BaseBackendModule):
         try:
             use_helper = bool(self.config.get("boot_diag_use_privileged_helper", True))
             evidence = await asyncio.to_thread(collect_evidence, use_helper)
-            state = load_state()
+            state = await asyncio.to_thread(load_state)
             last_session = state.get("last_session")
-            report = analyze(evidence, last_session, state.get("recent_boots", []))
-
-            history_key = (
+            history_key = str(
                 evidence.get("previous_boot_id")
                 or (last_session.get("boot_id") if isinstance(last_session, dict) else None)
-                or report["boot_id"]
+                or evidence.get("boot_id")
+                or "unknown"
             )
-            record_boot_summary(
-                str(history_key),
+            recent_boots = [
+                b for b in state.get("recent_boots", [])
+                if isinstance(b, dict) and b.get("boot_id") != history_key
+            ]
+            report = analyze(evidence, last_session, recent_boots)
+
+            await asyncio.to_thread(
+                record_boot_summary,
+                history_key,
                 report["os_clean_shutdown"],
                 report["app_clean_exit"],
                 report["status"],
@@ -239,7 +245,7 @@ class DiagnosticModule(BaseBackendModule):
 
             self._boot_evidence = evidence
             self._boot_report = report
-            payload = self._build_boot_report_payload()
+            payload = self._build_boot_report_payload(state=state)
             self.publish("diagnostic.boot_report_ready", payload)
             await self._broadcast_ws({"type": "boot_report_ready", **payload})
             self.log.info(
@@ -252,7 +258,8 @@ class DiagnosticModule(BaseBackendModule):
             self.log.error(f"Boot diagnostic scan failed: {exc}", exc_info=True)
 
     async def _handle_get_boot_report(self, request: web.Request) -> web.Response:
-        return web.json_response(self._build_boot_report_payload())
+        state = await asyncio.to_thread(load_state) if self._boot_report is not None else None
+        return web.json_response(self._build_boot_report_payload(state=state))
 
     async def _handle_post_boot_dismiss(self, request: web.Request) -> web.Response:
         try:
@@ -264,7 +271,7 @@ class DiagnosticModule(BaseBackendModule):
         incident_id = str(body.get("incident_id") or "").strip()
         if not incident_id:
             return web.json_response({"status": "error", "message": "Missing incident_id"}, status=400)
-        dismiss_incident(incident_id)
+        await asyncio.to_thread(dismiss_incident, incident_id)
         event = {"incident_id": incident_id}
         self.publish("diagnostic.boot_report_dismissed", event)
         await self._broadcast_ws({"type": "boot_report_dismissed", **event})
@@ -277,11 +284,13 @@ class DiagnosticModule(BaseBackendModule):
         return web.json_response({"status": "started"}, status=202)
 
     async def _handle_get_boot_export_zip(self, request: web.Request) -> web.Response:
-        if self._boot_report is None or self._boot_evidence is None:
+        report = self._boot_report
+        evidence = self._boot_evidence
+        if report is None or evidence is None:
             return web.json_response({"status": "error", "message": "Boot diagnostic scan not ready"}, status=409)
-        state = load_state()
-        zip_bytes = await asyncio.to_thread(build_diagnostic_zip, self._boot_report, self._boot_evidence, state)
-        filename = build_export_filename(self._boot_report)
+        state = await asyncio.to_thread(load_state)
+        zip_bytes = await asyncio.to_thread(build_diagnostic_zip, report, evidence, state)
+        filename = build_export_filename(report)
         return web.Response(
             body=zip_bytes,
             content_type="application/zip",
@@ -453,11 +462,12 @@ class DiagnosticModule(BaseBackendModule):
         self.ws_clients.add(ws)
 
         # Send initial status
+        state = await asyncio.to_thread(load_state) if self._boot_report is not None else None
         await ws.send_str(json.dumps({
             "type": "initial_status",
             "active_test": self._active_test,
             "last_metrics": self._last_metrics,
-            "boot_report": self._build_boot_report_payload(),
+            "boot_report": self._build_boot_report_payload(state=state),
         }))
 
         try:

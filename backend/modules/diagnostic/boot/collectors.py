@@ -25,7 +25,8 @@ _CLEAN_SHUTDOWN_RE = re.compile(
     r"Reached target.*(Shutdown|Power-Off|Reboot)|System is (powering down|rebooting)",
     re.IGNORECASE,
 )
-_WTMP_SHUTDOWN_RE = re.compile(r"^shutdown\s+system down", re.MULTILINE)
+_WTMP_REBOOT_RE = re.compile(r"^reboot\s+system boot")
+_WTMP_SHUTDOWN_RE = re.compile(r"^shutdown\s+system down")
 
 
 def _now_iso() -> str:
@@ -96,12 +97,29 @@ def parse_acpi_bert_header(raw: bytes) -> dict:
     return {"signature": sig, "length": length, "raw_data_length": raw_len, "region_address": region_addr}
 
 
+def _infer_wtmp_clean_shutdown(wtmp_text: str) -> Optional[bool]:
+    """Scan `last -x` output newest-first for the transition preceding the current boot."""
+    if not wtmp_text:
+        return None
+    seen_current_reboot = False
+    for line in wtmp_text.splitlines():
+        if _WTMP_REBOOT_RE.match(line):
+            if not seen_current_reboot:
+                seen_current_reboot = True
+                continue
+            return False
+        if _WTMP_SHUTDOWN_RE.match(line):
+            return True
+    return None
+
+
 def infer_linux_clean_shutdown(journal_tail: str, wtmp_text: str, volatile_journal: bool) -> Optional[bool]:
     """Infer whether the previous Linux boot ended cleanly from journal tail or wtmp output."""
     if journal_tail and _CLEAN_SHUTDOWN_RE.search(journal_tail):
         return True
-    if wtmp_text and _WTMP_SHUTDOWN_RE.search(wtmp_text):
-        return True
+    wtmp_clean = _infer_wtmp_clean_shutdown(wtmp_text)
+    if wtmp_clean is not None:
+        return wtmp_clean
     if volatile_journal:
         return None
     if journal_tail:
@@ -269,10 +287,40 @@ def _collect_linux_local() -> dict:
     if rc == 0 and jboots_out.strip():
         try:
             boots_list = json.loads(jboots_out)
-            if len(boots_list) >= 2:
-                prev_boot_id = boots_list[-2].get("boot_id")
-                volatile_journal = False
-            sources.append(_source("journal_boots", "ok", boots_list, content_type="json", byte_size=len(jboots_out)))
+            if isinstance(boots_list, list):
+                if len(boots_list) >= 2 and isinstance(boots_list[-2], dict):
+                    prev_boot_id = boots_list[-2].get("boot_id")
+                    volatile_journal = False
+                compact_sz = len(json.dumps(boots_list).encode("utf-8"))
+                jboots_trunc = False
+                if compact_sz > MAX_SOURCE_BYTES:
+                    jboots_trunc = True
+                    kept: list = []
+                    budget = MAX_SOURCE_BYTES - 2
+                    for entry in reversed(boots_list):
+                        item_len = len(json.dumps(entry).encode("utf-8"))
+                        sep = 2 if kept else 0
+                        if item_len + sep > budget:
+                            break
+                        kept.append(entry)
+                        budget -= item_len + sep
+                    kept.reverse()
+                    if kept and len(json.dumps(kept).encode("utf-8")) > MAX_SOURCE_BYTES:
+                        kept.pop(0)
+                    boots_list = kept
+                sources.append(
+                    _source(
+                        "journal_boots",
+                        "ok",
+                        boots_list,
+                        content_type="json",
+                        truncated=jboots_trunc,
+                        byte_size=compact_sz,
+                    )
+                )
+            else:
+                txt, sz, trunc = _truncate_text(jboots_out)
+                sources.append(_source("journal_boots", "ok", txt, truncated=trunc, byte_size=sz))
         except json.JSONDecodeError:
             txt, sz, trunc = _truncate_text(jboots_out)
             sources.append(_source("journal_boots", "ok", txt, truncated=trunc, byte_size=sz))
@@ -281,9 +329,10 @@ def _collect_linux_local() -> dict:
         sources.append(_source("journal_boots", "unavailable", None, note=note))
 
     rc, wtmp_out, wtmp_err = _run_cmd(["last", "-x", "-n", "6", "shutdown", "reboot"])
+    wtmp_text = ""
     if rc == 0:
-        txt, sz, trunc = _truncate_text(wtmp_out)
-        sources.append(_source("wtmp_reboots", "ok", txt, truncated=trunc, byte_size=sz))
+        wtmp_text, sz, trunc = _truncate_text(wtmp_out)
+        sources.append(_source("wtmp_reboots", "ok", wtmp_text, truncated=trunc, byte_size=sz))
     else:
         sources.append(_source("wtmp_reboots", "unavailable", None, note=wtmp_err.strip()))
 
@@ -303,22 +352,29 @@ def _collect_linux_local() -> dict:
                 status = "permission_denied" if "denied" in err.lower() or "permission" in err.lower() else "unavailable"
                 sources.append(_source(sname, status, None, note=err.strip()))
     else:
+        fallback_err: Optional[dict] = None
         for fallback in (Path("/var/log/kern.log.1"), Path("/var/log/syslog.1")):
-            if fallback.exists():
-                try:
-                    with open(fallback, "rb") as fh:
-                        fh.seek(0, os.SEEK_END)
-                        size = fh.tell()
-                        truncated = size > MAX_SOURCE_BYTES
-                        fh.seek(max(0, size - MAX_SOURCE_BYTES))
-                        raw = fh.read(MAX_SOURCE_BYTES)
-                    txt = raw.decode("utf-8", errors="replace").strip()
-                    sources.append(_source("syslog_fallback", "ok", txt, truncated=truncated, note=str(fallback), byte_size=size))
-                except PermissionError:
-                    sources.append(_source("syslog_fallback", "permission_denied", None, note=str(fallback)))
-                except OSError as exc:
-                    sources.append(_source("syslog_fallback", "error", None, note=f"{fallback}: {exc}"))
+            if not fallback.exists():
+                continue
+            try:
+                with open(fallback, "rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    truncated = size > MAX_SOURCE_BYTES
+                    fh.seek(max(0, size - MAX_SOURCE_BYTES))
+                    raw = fh.read(MAX_SOURCE_BYTES)
+                txt = raw.decode("utf-8", errors="replace").strip()
+                sources.append(_source("syslog_fallback", "ok", txt, truncated=truncated, note=str(fallback), byte_size=size))
+                fallback_err = None
                 break
+            except PermissionError:
+                fallback_err = _source("syslog_fallback", "permission_denied", None, note=str(fallback))
+                continue
+            except OSError as exc:
+                fallback_err = _source("syslog_fallback", "error", None, note=f"{fallback}: {exc}")
+                continue
+        if fallback_err is not None:
+            sources.append(fallback_err)
 
     rc, kout, kerr = _run_cmd(["journalctl", "-b", "0", "-k", "-p", "0..4", "--no-pager", "-n", "500"])
     if rc != 0:
@@ -334,11 +390,15 @@ def _collect_linux_local() -> dict:
     pstore_dir = Path("/sys/fs/pstore")
     if pstore_dir.is_dir():
         try:
-            entries = sorted(
-                (p for p in pstore_dir.iterdir() if p.is_file()),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )[:MAX_PSTORE_FILES]
+            raw_entries = []
+            for p in pstore_dir.iterdir():
+                try:
+                    if p.is_file():
+                        raw_entries.append((p.stat().st_mtime, p))
+                except OSError:
+                    continue
+            raw_entries.sort(key=lambda item: item[0], reverse=True)
+            entries = [p for _, p in raw_entries[:MAX_PSTORE_FILES]]
             payload: Optional[dict[str, str]] = {}
             total_sz = 0
             pstore_truncated = False
@@ -354,6 +414,8 @@ def _collect_linux_local() -> dict:
                     sources.append(_source("pstore", "permission_denied", None, note=f"Cannot read {entry.name}"))
                     payload = None
                     break
+                except OSError:
+                    continue
                 if len(raw) > remaining:
                     raw = raw[:remaining]
                     pstore_truncated = True
@@ -375,6 +437,8 @@ def _collect_linux_local() -> dict:
                 )
         except PermissionError:
             sources.append(_source("pstore", "permission_denied", None, note="Requires root to list /sys/fs/pstore"))
+        except OSError as exc:
+            sources.append(_source("pstore", "error", None, note=str(exc)))
     else:
         sources.append(_source("pstore", "unavailable", None, note="/sys/fs/pstore absent"))
 
@@ -410,13 +474,17 @@ def _collect_linux_local() -> dict:
     efi_dir = Path("/sys/firmware/efi/efivars")
     if efi_dir.is_dir():
         try:
-            hits = [
-                {"name": p.name, "size": p.stat().st_size}
-                for p in sorted(efi_dir.glob("dump-type*"))
-            ]
+            hits = []
+            for p in sorted(efi_dir.glob("dump-type*")):
+                try:
+                    hits.append({"name": p.name, "size": p.stat().st_size})
+                except OSError:
+                    continue
             sources.append(_source("efi_crash_vars", "ok", hits, content_type="json", byte_size=len(json.dumps(hits))))
         except PermissionError:
             sources.append(_source("efi_crash_vars", "permission_denied", None, note="Cannot read efivars"))
+        except OSError as exc:
+            sources.append(_source("efi_crash_vars", "error", None, note=str(exc)))
     else:
         sources.append(_source("efi_crash_vars", "unavailable", None, note="efivars absent"))
 
@@ -457,7 +525,7 @@ def _collect_linux_local() -> dict:
         "previous_boot_id": prev_boot_id,
         "collected_at": _now_iso(),
         "privileged_helper_used": False,
-        "os_clean_shutdown": infer_linux_clean_shutdown(journal_prev_tail, wtmp_out, volatile_journal),
+        "os_clean_shutdown": infer_linux_clean_shutdown(journal_prev_tail, wtmp_text, volatile_journal),
         "dmi_bios": dmi_bios,
         "power_snapshot": pwr,
         "sources": sources,

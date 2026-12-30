@@ -72,7 +72,7 @@ fi
 
 # Validate every existing ancestor of INSTALL_DIR before creating directories.
 ANC="${INSTALL_DIR}"
-while [ ! -e "${ANC}" ] && [ "${ANC}" != "/" ]; do
+while [ ! -e "${ANC}" ] && [ ! -L "${ANC}" ] && [ "${ANC}" != "/" ]; do
     ANC="$(dirname "${ANC}")"
 done
 validate_root_owned_path "${ANC}"

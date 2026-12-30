@@ -26,7 +26,7 @@ _APP_OOM_RE = re.compile(r"python|nemo|qt6_gui", re.IGNORECASE)
 
 
 def _source_map(evidence: dict) -> dict[str, dict]:
-    return {s.get("name", ""): s for s in evidence.get("sources", []) if isinstance(s, dict)}
+    return {s.get("name", ""): s for s in (evidence.get("sources") or []) if isinstance(s, dict)}
 
 
 def _first_lines(text: str, pattern: re.Pattern, limit: int = 3) -> list[str]:
@@ -99,10 +99,16 @@ def _parse_windows_events(win_events: list) -> tuple[list[dict], list[dict], lis
     win_thermal: list[dict] = []
     win_bsod = False
 
+    seen_current_boot_start = False
     for ev in win_events:
         if not isinstance(ev, dict):
             continue
         eid = _safe_int(ev.get("id"), -1)
+        if eid == 6005:
+            if not seen_current_boot_start:
+                seen_current_boot_start = True
+                continue
+            break
         provider = str(ev.get("provider", ""))
         msg = str(ev.get("message", ""))[:240]
         data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
@@ -115,7 +121,10 @@ def _parse_windows_events(win_events: list) -> tuple[list[dict], list[dict], lis
             panic_refs.append({"source": "win_system_events", "excerpt": f"Event 41 BugcheckCode={data.get('BugcheckCode')}"})
         elif "WHEA-Logger" in provider and eid in (18, 19, 46, 47):
             ref = {"source": "win_system_events", "excerpt": f"Event {eid}: {msg}"}
-            if eid == 19 or "corrected" in msg.lower():
+            if eid == 19 or (
+                re.search(r"\bcorrected\b", msg, re.IGNORECASE)
+                and not re.search(r"\b(?:uncorrected|fatal)\b", msg, re.IGNORECASE)
+            ):
                 whea_corrected.append(ref)
             else:
                 whea_fatal.append(ref)
@@ -246,7 +255,7 @@ def analyze(evidence: dict, last_session: Optional[dict], recent_boots: list[dic
         cap = pwr.get("capacity")
         draining_on_ac = pwr.get("ac_online") is True and pwr.get("status") == "Discharging"
         note = ""
-        if cap is not None and cap <= 15:
+        if isinstance(cap, (int, float)) and not isinstance(cap, bool) and cap <= 15:
             note = f" Battery is critically low ({cap}%)."
         elif draining_on_ac:
             note = " Battery appears to be draining while connected to AC power."
@@ -331,7 +340,7 @@ def analyze(evidence: dict, last_session: Optional[dict], recent_boots: list[dic
                 "truncated": bool(s.get("truncated", False)),
                 "note": str(s.get("note", "")),
             }
-            for s in evidence.get("sources", [])
+            for s in (evidence.get("sources") or [])
             if isinstance(s, dict)
         ],
         "privileged_helper_used": bool(evidence.get("privileged_helper_used", False)),

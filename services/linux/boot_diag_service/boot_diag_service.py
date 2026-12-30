@@ -14,6 +14,7 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -45,7 +46,24 @@ _CLEAN_SHUTDOWN_RE = re.compile(
     r"Reached target.*(Shutdown|Power-Off|Reboot)|System is (powering down|rebooting)",
     re.IGNORECASE,
 )
-_WTMP_SHUTDOWN_RE = re.compile(r"^shutdown\s+system down", re.MULTILINE)
+_WTMP_REBOOT_RE = re.compile(r"^reboot\s+system boot")
+_WTMP_SHUTDOWN_RE = re.compile(r"^shutdown\s+system down")
+
+
+def _infer_wtmp_clean_shutdown(wtmp_text: str) -> Optional[bool]:
+    """Scan `last -x` output newest-first for the transition preceding the current boot."""
+    if not wtmp_text:
+        return None
+    seen_current_reboot = False
+    for line in wtmp_text.splitlines():
+        if _WTMP_REBOOT_RE.match(line):
+            if not seen_current_reboot:
+                seen_current_reboot = True
+                continue
+            return False
+        if _WTMP_SHUTDOWN_RE.match(line):
+            return True
+    return None
 
 
 def _now_iso() -> str:
@@ -123,10 +141,11 @@ def _run_cmd(
     stdout_cap = max(1, max_stdout_bytes)
     stdout_buf = bytearray()
     stderr_buf = bytearray()
-    sel = selectors.DefaultSelector()
+    sel: Optional[selectors.DefaultSelector] = None
     deadline = time.monotonic() + timeout
 
     try:
+        sel = selectors.DefaultSelector()
         assert proc.stdout is not None and proc.stderr is not None
         sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
         sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
@@ -163,7 +182,8 @@ def _run_cmd(
         _terminate_proc(proc)
         return 1, "", str(exc)
     finally:
-        sel.close()
+        if sel is not None:
+            sel.close()
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
                 try:
@@ -329,31 +349,56 @@ def collect_boot_evidence() -> dict:
             else:
                 sources.append(_source(sname, "unavailable", None, note=err.strip()))
     else:
+        fallback_err: Optional[dict] = None
         for fb in (Path("/var/log/kern.log.1"), Path("/var/log/syslog.1")):
-            if fb.exists():
-                try:
-                    with open(fb, "rb") as fh:
-                        fh.seek(0, os.SEEK_END)
-                        size = fh.tell()
-                        truncated = size > MAX_SOURCE_BYTES
-                        fh.seek(max(0, size - MAX_SOURCE_BYTES))
-                        raw = fh.read(MAX_SOURCE_BYTES)
-                    txt = raw.decode("utf-8", errors="replace").strip()
-                    sources.append(
-                        _source(
-                            "syslog_fallback",
-                            "ok",
-                            txt,
-                            truncated=truncated,
-                            note=str(fb),
-                            byte_size=size,
-                        )
+            fd = -1
+            try:
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                fd = os.open(fb, flags)
+                st_info = os.fstat(fd)
+                if not stat.S_ISREG(st_info.st_mode):
+                    fallback_err = _source("syslog_fallback", "error", None, note=f"{fb}: not a regular file")
+                    continue
+                size = st_info.st_size
+                truncated = size > MAX_SOURCE_BYTES
+                os.lseek(fd, max(0, size - MAX_SOURCE_BYTES), os.SEEK_SET)
+                chunks: list[bytes] = []
+                remaining = MAX_SOURCE_BYTES
+                while remaining > 0:
+                    chunk = os.read(fd, min(65_536, remaining))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                txt = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                sources.append(
+                    _source(
+                        "syslog_fallback",
+                        "ok",
+                        txt,
+                        truncated=truncated,
+                        note=str(fb),
+                        byte_size=size,
                     )
-                except PermissionError:
-                    sources.append(_source("syslog_fallback", "permission_denied", None, note=str(fb)))
-                except OSError as exc:
-                    sources.append(_source("syslog_fallback", "error", None, note=f"{fb}: {exc}"))
+                )
+                fallback_err = None
                 break
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                fallback_err = _source("syslog_fallback", "permission_denied", None, note=str(fb))
+                continue
+            except OSError as exc:
+                fallback_err = _source("syslog_fallback", "error", None, note=f"{fb}: {exc}")
+                continue
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        if fallback_err is not None:
+            sources.append(fallback_err)
 
     rc, kout, kerr = _run_cmd(["journalctl", "-b", "0", "-k", "-p", "0..4", "--no-pager", "-n", "500"])
     if rc != 0:
@@ -467,10 +512,11 @@ def collect_boot_evidence() -> dict:
     sources.append(_source("power_supply", "ok", pwr, content_type="json", byte_size=len(json.dumps(pwr))))
 
     clean: Optional[bool]
+    wtmp_clean = _infer_wtmp_clean_shutdown(wtmp_text)
     if journal_prev_tail and _CLEAN_SHUTDOWN_RE.search(journal_prev_tail):
         clean = True
-    elif wtmp_text and _WTMP_SHUTDOWN_RE.search(wtmp_text):
-        clean = True
+    elif wtmp_clean is not None:
+        clean = wtmp_clean
     elif volatile_journal:
         clean = None
     elif journal_prev_tail:
@@ -535,7 +581,6 @@ def main() -> None:
 
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
-    bus_name = dbus.service.BusName(BUS_NAME, bus)
 
     def _authorize(sender: str) -> bool:
         try:
@@ -561,6 +606,7 @@ def main() -> None:
             return collect_boot_evidence_json()
 
     BootDiagService(bus, OBJECT_PATH)
+    bus_name = dbus.service.BusName(BUS_NAME, bus)
     _ = bus_name
     loop = GLib.MainLoop()
 

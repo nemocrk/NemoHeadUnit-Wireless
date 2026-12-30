@@ -42,6 +42,19 @@ def test_infer_linux_clean_shutdown():
     assert infer_linux_clean_shutdown("Reached target Power-Off.", "", volatile_journal=False) is True
     assert infer_linux_clean_shutdown("systemd[1]: Starting foo", "", volatile_journal=False) is False
     assert infer_linux_clean_shutdown("", "shutdown system down  6.6", volatile_journal=True) is True
+    # Unclean reboot behind an older clean shutdown must return False
+    wtmp_unclean = (
+        "reboot   system boot  6.6  Wed Dec 30 12:00\n"
+        "reboot   system boot  6.6  Wed Dec 30 11:00\n"
+        "shutdown system down  6.6  Wed Dec 30 10:00\n"
+    )
+    assert infer_linux_clean_shutdown("", wtmp_unclean, volatile_journal=True) is False
+    wtmp_clean = (
+        "reboot   system boot  6.6  Wed Dec 30 12:00\n"
+        "shutdown system down  6.6  Wed Dec 30 11:55\n"
+        "reboot   system boot  6.6  Wed Dec 30 11:00\n"
+    )
+    assert infer_linux_clean_shutdown("", wtmp_clean, volatile_journal=True) is True
 
 
 def test_parse_windows_events_xml_and_clean_inference():
@@ -405,5 +418,119 @@ def test_linux_bounded_pstore_and_syslog_fallback_caps(tmp_path):
     assert smap["syslog_fallback"]["byte_size"] == syslog_file.stat().st_size
     assert "TAIL_END_MARKER" in smap["syslog_fallback"]["data"]
     assert "OLD_LINE" not in smap["syslog_fallback"]["data"]
+
+
+def test_linux_wtmp_rc_gate_fallback_continue_oserror_and_boots_cap(tmp_path):
+    from backend.modules.diagnostic.boot import collectors
+
+    boot_id_file = tmp_path / "boot_id"
+    boot_id_file.write_text("boot-edge-1\n", encoding="utf-8")
+
+    kern_log = tmp_path / "kern.log.1"
+    kern_log.write_text("blocked\n", encoding="utf-8")
+    syslog_file = tmp_path / "syslog.1"
+    syslog_file.write_text("SYSLOG_OK\n", encoding="utf-8")
+
+    pstore_dir = tmp_path / "pstore"
+    pstore_dir.mkdir()
+    (pstore_dir / "good").write_text("ok-entry", encoding="utf-8")
+    (pstore_dir / "vanish").write_text("gone", encoding="utf-8")
+
+    efi_dir = tmp_path / "efivars"
+    efi_dir.mkdir()
+    (efi_dir / "dump-type0-1").write_bytes(b"efi")
+
+    missing = tmp_path / "missing"
+    orig_path = collectors.Path
+    orig_open = open
+
+    def fake_path(arg):
+        s = str(arg)
+        mapping = {
+            "/proc/sys/kernel/random/boot_id": boot_id_file,
+            "/var/log/journal": missing,
+            "/var/log/kern.log.1": kern_log,
+            "/var/log/syslog.1": syslog_file,
+            "/sys/fs/pstore": pstore_dir,
+            "/sys/firmware/acpi/tables/BERT": missing,
+            "/sys/firmware/efi/efivars": efi_dir,
+            "/sys/class/power_supply": missing,
+            "/sys/class/dmi/id": missing,
+            "/var/lib/systemd/coredump": missing,
+        }
+        return mapping.get(s, orig_path(arg))
+
+    def fake_open(path, *args, **kwargs):
+        p_str = str(path)
+        if p_str == str(kern_log):
+            raise PermissionError("denied")
+        if p_str.endswith("/vanish"):
+            raise OSError("vanished")
+        return orig_open(path, *args, **kwargs)
+
+    huge_boots = [{"index": i - 6000, "boot_id": f"{i:032x}"} for i in range(6000)]
+
+    def fake_run(cmd, timeout=10.0):
+        if cmd[:2] == ["journalctl", "--list-boots"]:
+            return 0, json.dumps(huge_boots), ""
+        if cmd[0] == "last":
+            # Non-zero exit code must ignore stdout
+            return 1, "shutdown system down  6.6\n", "last failed"
+        return 1, "", "unavailable"
+
+    with patch.object(collectors, "Path", side_effect=fake_path), \
+         patch.object(collectors, "_run_cmd", side_effect=fake_run), \
+         patch("builtins.open", side_effect=fake_open), \
+         patch("shutil.which", return_value=None):
+        ev = collectors._collect_linux_local()
+
+    smap = {s["name"]: s for s in ev["sources"]}
+    assert ev["os_clean_shutdown"] is None  # wtmp ignored when rc=1 and journal_prev_tail empty
+    assert smap["wtmp_reboots"]["status"] == "unavailable"
+    assert smap["pstore"]["status"] == "ok"
+    assert "good" in smap["pstore"]["data"]
+    assert "vanish" not in smap["pstore"]["data"]
+    assert smap["journal_boots"]["truncated"] is True
+    assert len(json.dumps(smap["journal_boots"]["data"]).encode("utf-8")) <= MAX_SOURCE_BYTES
+
+    # Also confirm syslog_fallback continuation when volatile_journal stays True
+    def fake_run_no_boots(cmd, timeout=10.0):
+        if cmd[0] == "last":
+            return 1, "shutdown system down  6.6\n", "last failed"
+        return 1, "", "unavailable"
+
+    with patch.object(collectors, "Path", side_effect=fake_path), \
+         patch.object(collectors, "_run_cmd", side_effect=fake_run_no_boots), \
+         patch("builtins.open", side_effect=fake_open), \
+         patch("shutil.which", return_value=None):
+        ev2 = collectors._collect_linux_local()
+
+    smap2 = {s["name"]: s for s in ev2["sources"]}
+    assert ev2["os_clean_shutdown"] is None
+    assert smap2["syslog_fallback"]["status"] == "ok"
+    assert "SYSLOG_OK" in smap2["syslog_fallback"]["data"]
+
+    # Non-dict second-to-last entry in journal_boots must not raise AttributeError
+    def fake_run_bad_boots(cmd, timeout=10.0):
+        if cmd[:2] == ["journalctl", "--list-boots"]:
+            return 0, json.dumps(["not-a-dict", {"boot_id": "cur"}]), ""
+        return 1, "", "unavailable"
+
+    with patch.object(collectors, "Path", side_effect=fake_path), \
+         patch.object(collectors, "_run_cmd", side_effect=fake_run_bad_boots), \
+         patch("shutil.which", return_value=None):
+        ev3 = collectors._collect_linux_local()
+    assert ev3["previous_boot_id"] is None
+
+    # Directory-level OSError on pstore and efivars returns status="error"
+    with patch.object(collectors, "Path", side_effect=fake_path), \
+         patch.object(collectors, "_run_cmd", return_value=(1, "", "unavailable")), \
+         patch.object(orig_path, "iterdir", side_effect=OSError("io error")), \
+         patch.object(orig_path, "glob", side_effect=OSError("efi io error")), \
+         patch("shutil.which", return_value=None):
+        ev4 = collectors._collect_linux_local()
+    smap4 = {s["name"]: s for s in ev4["sources"]}
+    assert smap4["pstore"]["status"] == "error"
+    assert smap4["efi_crash_vars"]["status"] == "error"
 
 

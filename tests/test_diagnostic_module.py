@@ -224,6 +224,62 @@ class TestDiagnosticModule(unittest.IsolatedAsyncioTestCase):
             await module2.teardown()
             mock_scan_task.cancel.assert_called_once()
 
+    async def test_rescan_dedupes_history_key_and_export_snapshots_report(self):
+        import json
+        import pathlib
+        import tempfile
+        from aiohttp.test_utils import make_mocked_request
+        from backend.modules.diagnostic.boot.sentinel import record_boot_summary
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("shared.base_module.BusClient"), \
+             patch("modules.diagnostic.boot.sentinel.get_user_config_dir", return_value=pathlib.Path(tmp)), \
+             patch("backend.modules.diagnostic.boot.sentinel.get_user_config_dir", return_value=pathlib.Path(tmp)):
+            # Seed history with 1 existing unclean entry for boot-prev + 1 for boot-older
+            record_boot_summary("boot-older", False, True, "unclean_os", config_dir=pathlib.Path(tmp))
+            record_boot_summary("boot-prev", False, True, "unclean_os", config_dir=pathlib.Path(tmp))
+
+            module = DiagnosticModule()
+            module.publish = MagicMock()
+            fake_ev = {
+                "platform": "linux",
+                "boot_id": "boot-cur",
+                "previous_boot_id": "boot-prev",
+                "collected_at": "2026-12-30T16:00:00Z",
+                "privileged_helper_used": False,
+                "os_clean_shutdown": False,
+                "dmi_bios": {},
+                "power_snapshot": {},
+                "sources": [],
+            }
+            with patch("backend.modules.diagnostic.main.collect_evidence", return_value=fake_ev):
+                await module._execute_boot_scan()
+
+            rule_ids = {f["rule_id"] for f in module._boot_report["findings"]}
+            self.assertNotIn("repeated_unclean_boots", rule_ids)
+
+            # Mutate _boot_report mid-export; filename and ZIP must both reflect snapshotted report
+            orig_report = module._boot_report
+            module._boot_report = dict(orig_report, boot_id="snap-1111")
+            module._boot_evidence = dict(fake_ev, boot_id="snap-1111")
+            captured_reports = []
+
+            def _fake_zip(rep, ev, st):
+                captured_reports.append(rep["boot_id"])
+                return b"PK\x03\x04zip"
+
+            async def _swap_to_thread(fn, *args, **kwargs):
+                if getattr(fn, "__name__", "") == "load_state":
+                    module._boot_report = dict(orig_report, boot_id="new-9999")
+                return fn(*args, **kwargs)
+
+            with patch("backend.modules.diagnostic.main.build_diagnostic_zip", side_effect=_fake_zip), \
+                 patch("backend.modules.diagnostic.main.asyncio.to_thread", side_effect=_swap_to_thread):
+                zresp = await module._handle_get_boot_export_zip(make_mocked_request("GET", "/boot/export.zip"))
+
+            self.assertEqual(captured_reports, ["snap-1111"])
+            self.assertIn("nemo-boot-diag-snap-111-", zresp.headers.get("Content-Disposition", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

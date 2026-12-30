@@ -104,9 +104,12 @@ export class BootDiagnosticController {
             if (!data.incident_id || data.incident_id === this.incidentId) {
                 this.hideModal();
             }
-            if (this.payload && this.payload.incident_id === data.incident_id) {
-                this.payload.dismissed = true;
-                this.updateDrawerCard();
+            if (this.payload) {
+                const currentInc = this.payload.incident_id || this.payload.report?.incident_id || '';
+                if (!data.incident_id || data.incident_id === currentInc) {
+                    this.payload.dismissed = true;
+                    this.updateDrawerCard();
+                }
             }
         }
     }
@@ -133,12 +136,17 @@ export class BootDiagnosticController {
         const top = alerting[0] || findings[0] || null;
         this.incidentId = payload.incident_id || report.incident_id || '';
 
-        const sev = top?.severity || 'info';
+        let sev = top?.severity;
+        if (sev !== 'critical' && sev !== 'warning') {
+            sev = report.status === 'unclean_os'
+                ? 'critical'
+                : (report.status === 'unclean_app' || report.status === 'anomaly' ? 'warning' : 'ok');
+        }
         if (this.badgeEl) {
             this.badgeEl.textContent = sev === 'critical' ? 'CRITICAL' : (sev === 'warning' ? 'WARNING' : 'HEALTHY');
             this.badgeEl.className = `boot-diag-badge sev-${sev}`;
         }
-        const conf = top?.confidence !== undefined ? ` (${Math.round(top.confidence * 100)}%)` : '';
+        const conf = typeof top?.confidence === 'number' ? ` (${Math.round(top.confidence * 100)}%)` : '';
         if (this.titleEl) this.titleEl.textContent = top ? `${top.title}${conf}` : 'Boot Health OK';
         if (this.summaryEl) this.summaryEl.textContent = report.summary || '';
         if (this.findingsEl) {
@@ -168,7 +176,8 @@ export class BootDiagnosticController {
 
         this.stopTimer();
         this.paused = false;
-        this.totalSec = Math.max(1, Number(payload.timeout_sec || 20));
+        const parsed = Number(payload.timeout_sec);
+        this.totalSec = Math.max(1, Number.isFinite(parsed) && parsed > 0 ? parsed : 20);
         this.remaining = this.totalSec;
         if (autoDismiss) {
             this.timerLabel?.classList.remove('hidden');

@@ -1086,6 +1086,14 @@ class Qt6GuiModule(BaseBackendModule):
         t.start()
         return t
 
+    def _show_toast_safe(self, message: str, toast_type: str = "info", **kwargs) -> None:
+        if not self.main_window:
+            return
+        try:
+            self.main_window.toast_widget.show_toast(message, toast_type, **kwargs)
+        except (RuntimeError, AttributeError):
+            pass
+
     def _on_boot_rescan_requested(self) -> threading.Thread:
         def _worker():
             try:
@@ -1097,17 +1105,16 @@ class Qt6GuiModule(BaseBackendModule):
                 )
                 with urllib.request.urlopen(req, timeout=5.0) as resp:
                     resp.read()
-                if self.main_window:
-                    self.main_window.toast_widget.show_toast("Boot diagnostic rescan started", "info")
+                self._show_toast_safe("Boot diagnostic rescan started", "info")
             except urllib.error.HTTPError as exc:
-                if exc.code == 409 and self.main_window:
-                    self.main_window.toast_widget.show_toast("Boot diagnostic scan already running", "warning")
-                elif self.main_window:
-                    self.main_window.toast_widget.show_toast(f"Rescan failed (HTTP {exc.code})", "error")
+                if exc.code == 409:
+                    self._show_toast_safe("Boot diagnostic scan already running", "warning")
+                else:
+                    self.log.warning(f"Failed to trigger boot diagnostic rescan (HTTP {exc.code}): {exc}")
+                    self._show_toast_safe(f"Rescan failed (HTTP {exc.code})", "error")
             except Exception as exc:
                 self.log.warning(f"Failed to trigger boot diagnostic rescan: {exc}")
-                if self.main_window:
-                    self.main_window.toast_widget.show_toast(f"Rescan failed: {exc}", "error")
+                self._show_toast_safe(f"Rescan failed: {exc}", "error")
 
         t = threading.Thread(target=_worker, name="qt6-boot-diag-rescan", daemon=True)
         t.start()
@@ -1157,17 +1164,15 @@ class Qt6GuiModule(BaseBackendModule):
             if saved_path is None:
                 raise OSError(f"No writable export directory available: {last_err}")
 
-            if self.main_window:
-                self.main_window.toast_widget.show_toast(
-                    f"Saved diagnostic ZIP: {saved_path}",
-                    "success",
-                    duration_ms=5000,
-                )
+            self._show_toast_safe(
+                f"Saved diagnostic ZIP: {saved_path}",
+                "success",
+                duration_ms=5000,
+            )
             return saved_path
         except Exception as exc:
             self.log.warning(f"Failed to export boot diagnostic ZIP: {exc}")
-            if self.main_window:
-                self.main_window.toast_widget.show_toast(f"Export failed: {exc}", "error")
+            self._show_toast_safe(f"Export failed: {exc}", "error")
             return None
 
     async def _hydrate_initial_bt_state(self) -> None:
