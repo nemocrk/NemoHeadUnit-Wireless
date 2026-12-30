@@ -16,7 +16,7 @@ Provide a cross-platform (Linux & Windows) startup diagnostic feature tailored f
 - **Analysis & evidence:** Deterministic, offline rule-based classifier producing ranked findings with confidence, plain-English explanation, and suggested check — plus grouped raw evidence exportable as a sanitized `.zip` archive.
 - **Privilege model:** Dedicated read-only privileged Linux helper (`services/linux/boot_diag_service/`, `org.nemo.BootDiag`) mirroring `services/linux/ap_manager_service/` (D-Bus + Polkit + systemd), with silent fallback to unprivileged reads when absent. Windows uses stdlib `subprocess` (`wevtutil` / PowerShell) with graceful degradation for admin-only providers.
 - **Modal UX:** Touch-friendly overlay with severity badge, verdict, expandable raw details, **Export ZIP**, explicit **`×`** dismiss button, and auto-dismiss countdown (default 20 s) that pauses on any user interaction.
-- **Zero new external dependencies:** Stdlib (`asyncio`, `hashlib`, `io`, `json`, `os`, `pathlib`, `re`, `subprocess`, `tempfile`, `zipfile`) plus existing `aiohttp`, `PyQt6`, and `dbus-next` (Linux helper).
+- **Zero new external dependencies:** Stdlib (`asyncio`, `hashlib`, `io`, `json`, `os`, `pathlib`, `re`, `subprocess`, `tempfile`, `zipfile`) plus existing `aiohttp`, `PyQt6`, and `dbus-python` + `gi.repository.GLib` (Linux helper, matching `services/linux/ap_manager_service/`).
 
 ### Non-Goals
 
@@ -154,8 +154,8 @@ Mirrors `services/linux/ap_manager_service/` with strict least-privilege design:
 - **Single read-only method:** `CollectBootEvidence() -> s` (returns JSON string, total payload capped at 2 MB). Takes **zero caller arguments** — no arbitrary file path or command execution is possible.
 - **Polkit action:** `org.nemo.bootdiag.collect` (defaults `allow_any=yes`, `allow_inactive=yes`, `allow_active=yes` matching `org.nemo.APManager.policy` for headless automotive kiosks).
 - **Systemd unit filename:** `org.nemo.BootDiag.service`, matching `SystemdService=org.nemo.BootDiag.service` in `org.nemo.BootDiag.dbus-service`.
-- **Isolation:** `boot_diag_service.py` is self-contained (stdlib + `dbus-next` only, no imports from writable user directories) so root execution cannot be hijacked by tampering with module files.
-- **Client fallback:** `collectors.py` calls `org.nemo.BootDiag.CollectBootEvidence()` with a 5 s timeout when `boot_diag_use_privileged_helper` is `True` and `dbus_next` is available. On missing service, `AccessDenied`, timeout, or connection error, it logs at `debug`/`info` and runs the equivalent allowlisted collector logic in-process using current user permissions (`privileged_helper_used: false`).
+- **Isolation:** `boot_diag_service.py` is self-contained (stdlib + `dbus-python`/`gi.repository.GLib` only, no imports from writable user directories) so root execution cannot be hijacked by tampering with module files.
+- **Client fallback:** `collectors.py` calls `org.nemo.BootDiag.CollectBootEvidence()` with a 5 s timeout when `boot_diag_use_privileged_helper` is `True` and `dbus` (`dbus-python`) is available. On missing service, `AccessDenied`, timeout, or connection error, it logs at `debug`/`info` and runs the equivalent allowlisted collector logic in-process using current user permissions (`privileged_helper_used: false`).
 
 ### Linux Evidence Sources (Fixed Allowlist, 256 KB Cap Each)
 
