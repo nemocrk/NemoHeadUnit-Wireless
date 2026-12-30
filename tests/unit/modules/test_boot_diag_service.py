@@ -1,0 +1,254 @@
+import ast
+import importlib.util
+import json
+import struct
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.skipif(sys.platform == "win32", reason="Linux-only D-Bus service"),
+]
+
+SVC_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "services"
+    / "linux"
+    / "boot_diag_service"
+    / "boot_diag_service.py"
+)
+
+
+def _load_service_module():
+    spec = importlib.util.spec_from_file_location("boot_diag_service", SVC_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_service_collect_is_zero_arg_capped_json():
+    mod = _load_service_module()
+    assert mod.BUS_NAME == "org.nemo.BootDiag"
+    assert mod.OBJECT_PATH == "/org/nemo/BootDiag"
+    assert mod.INTERFACE == "org.nemo.BootDiag"
+    assert mod.POLKIT_ACTION == "org.nemo.bootdiag.collect"
+    assert mod.MAX_SOURCE_BYTES == 262_144
+    assert mod.MAX_TOTAL_BYTES == 2 * 1024 * 1024
+
+    raw = mod.collect_boot_evidence_json()
+    parsed = json.loads(raw)
+    assert parsed["platform"] == "linux"
+    assert parsed["privileged_helper_used"] is True
+    assert len(raw.encode("utf-8")) <= mod.MAX_TOTAL_BYTES
+
+
+def test_service_is_strictly_self_contained():
+    tree = ast.parse(SVC_PATH.read_text(encoding="utf-8"))
+    top_level_imports = set()
+    all_imports = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                all_imports.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            all_imports.add(node.module.split(".")[0])
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top_level_imports.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top_level_imports.add(node.module.split(".")[0])
+
+    assert "backend" not in all_imports
+    assert "dbus" not in top_level_imports
+    assert "gi" not in top_level_imports
+
+
+def test_run_cmd_encoding_and_unicode_decode_error():
+    mod = _load_service_module()
+    ok_res = MagicMock(returncode=0, stdout="ok", stderr="")
+    with patch.object(mod.subprocess, "run", return_value=ok_res) as mock_run:
+        rc, out, err = mod._run_cmd(["echo", "hi"])
+        assert (rc, out, err) == (0, "ok", "")
+        kwargs = mock_run.call_args.kwargs
+        assert kwargs["encoding"] == "utf-8"
+        assert kwargs["errors"] == "replace"
+
+    with patch.object(
+        mod.subprocess,
+        "run",
+        side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    ):
+        rc, out, err = mod._run_cmd(["bad-encoding"])
+        assert rc == 1
+        assert out == ""
+        assert "invalid start byte" in err
+
+
+def test_read_power_deprioritizes_adp1(tmp_path):
+    mod = _load_service_module()
+    ps = tmp_path / "power_supply"
+    adp1 = ps / "ADP1"
+    ac0 = ps / "AC0"
+    bat0 = ps / "BAT0"
+    adp1.mkdir(parents=True)
+    ac0.mkdir(parents=True)
+    bat0.mkdir(parents=True)
+
+    (adp1 / "type").write_text("Mains\n", encoding="utf-8")
+    (adp1 / "online").write_text("1\n", encoding="utf-8")
+    (ac0 / "type").write_text("Mains\n", encoding="utf-8")
+    (ac0 / "online").write_text("0\n", encoding="utf-8")
+    (bat0 / "type").write_text("Battery\n", encoding="utf-8")
+    (bat0 / "present").write_text("1\n", encoding="utf-8")
+    (bat0 / "capacity").write_text("72\n", encoding="utf-8")
+    (bat0 / "status").write_text("Discharging\n", encoding="utf-8")
+
+    orig_path = mod.Path
+    with patch.object(mod, "Path", side_effect=lambda p: ps if str(p) == "/sys/class/power_supply" else orig_path(p)):
+        info = mod._read_power()
+
+    assert info["ac_online"] is False
+    assert info["has_battery"] is True
+    assert info["capacity"] == 72
+    assert info["status"] == "Discharging"
+
+
+def test_bounded_pstore_bert_syslog_and_wtmp_rc_gate(tmp_path):
+    mod = _load_service_module()
+
+    boot_id_file = tmp_path / "boot_id"
+    boot_id_file.write_text("B" * (mod.MAX_SOURCE_BYTES + 100) + "\n", encoding="utf-8")
+
+    pstore_dir = tmp_path / "pstore"
+    pstore_dir.mkdir()
+    (pstore_dir / "subdir").mkdir()
+    half_plus = (mod.MAX_SOURCE_BYTES // 2) + 1024
+    for i in range(3):
+        (pstore_dir / f"dmesg-ramoops-{i:02d}").write_bytes(f"{i}".encode("ascii") * half_plus)
+
+    bert_file = tmp_path / "BERT"
+    bert_hdr = b"BERT" + struct.pack("<I", 48) + b"\x01" * 28 + struct.pack("<I", 64) + struct.pack("<Q", 0xABCD0000)
+    bert_file.write_bytes(bert_hdr + (b"\xAA" * (mod.MAX_BERT_BYTES + 500)))
+
+    syslog_file = tmp_path / "syslog.1"
+    syslog_file.write_bytes((b"OLD_LINE\n" * 100) + (b"X" * (mod.MAX_SOURCE_BYTES + 1000)) + b"TAIL_END_MARKER\n")
+
+    missing = tmp_path / "missing"
+    orig_path = mod.Path
+
+    def fake_path(arg):
+        s = str(arg)
+        mapping = {
+            "/proc/sys/kernel/random/boot_id": boot_id_file,
+            "/var/log/journal": missing,
+            "/var/log/kern.log.1": missing,
+            "/var/log/syslog.1": syslog_file,
+            "/sys/fs/pstore": pstore_dir,
+            "/sys/firmware/acpi/tables/BERT": bert_file,
+            "/sys/firmware/efi/efivars": missing,
+            "/sys/class/power_supply": missing,
+            "/sys/class/dmi/id": missing,
+        }
+        return mapping.get(s, orig_path(arg))
+
+    huge_non_json_boots = "Z" * (mod.MAX_SOURCE_BYTES + 500)
+
+    def fake_run_cmd(cmd, timeout=10.0):
+        if cmd[:2] == ["journalctl", "--list-boots"]:
+            return 0, huge_non_json_boots, ""
+        if cmd[:2] == ["last", "-x"]:
+            # Non-zero exit code with misleading stdout must NOT mark clean shutdown
+            return 1, "shutdown system down  6.6\n", "last failed"
+        return 1, "", "unavailable"
+
+    with patch.object(mod, "Path", side_effect=fake_path), \
+         patch.object(mod, "_run_cmd", side_effect=fake_run_cmd), \
+         patch.object(mod.shutil, "which", return_value=None):
+        ev = mod.collect_boot_evidence()
+
+    smap = {s["name"]: s for s in ev["sources"]}
+    assert ev["os_clean_shutdown"] is None
+    assert smap["boot_id"]["truncated"] is True
+    assert len(ev["boot_id"].encode("utf-8")) == mod.MAX_SOURCE_BYTES
+
+    assert smap["journal_boots"]["truncated"] is True
+    assert len(smap["journal_boots"]["data"].encode("utf-8")) == mod.MAX_SOURCE_BYTES
+
+    assert smap["wtmp_reboots"]["status"] == "unavailable"
+
+    assert smap["pstore"]["truncated"] is True
+    assert smap["pstore"]["byte_size"] == mod.MAX_SOURCE_BYTES
+    assert "subdir" not in smap["pstore"]["data"]
+    assert len(smap["pstore"]["data"]) == 2
+
+    assert smap["acpi_bert"]["truncated"] is True
+    assert smap["acpi_bert"]["byte_size"] == mod.MAX_BERT_BYTES
+    assert smap["acpi_bert"]["data"]["signature"] == "BERT"
+    assert smap["acpi_bert"]["data"]["region_address"] == 0xABCD0000
+
+    assert smap["syslog_fallback"]["truncated"] is True
+    assert smap["syslog_fallback"]["byte_size"] == syslog_file.stat().st_size
+    assert "TAIL_END_MARKER" in smap["syslog_fallback"]["data"]
+    assert "OLD_LINE" not in smap["syslog_fallback"]["data"]
+
+
+def test_wtmp_and_json_boots_truncation():
+    mod = _load_service_module()
+    huge_wtmp = ("old line\n" * 40000) + "shutdown system down  6.6\n"
+    huge_boots = [{"index": i - 10000, "boot_id": f"{i:032x}"} for i in range(10000)]
+    huge_boots_json = json.dumps(huge_boots)
+    assert len(huge_boots_json.encode("utf-8")) > mod.MAX_SOURCE_BYTES
+
+    def fake_run_cmd(cmd, timeout=10.0):
+        if cmd[:2] == ["journalctl", "--list-boots"]:
+            return 0, huge_boots_json, ""
+        if cmd[:2] == ["last", "-x"]:
+            return 0, huge_wtmp, ""
+        return 1, "", "unavailable"
+
+    with patch.object(mod, "_run_cmd", side_effect=fake_run_cmd), \
+         patch.object(mod.shutil, "which", return_value=None):
+        ev = mod.collect_boot_evidence()
+
+    smap = {s["name"]: s for s in ev["sources"]}
+    assert ev["os_clean_shutdown"] is True
+    assert ev["previous_boot_id"] == f"{9998:032x}"
+    assert smap["journal_boots"]["truncated"] is True
+    assert len(json.dumps(smap["journal_boots"]["data"]).encode("utf-8")) <= mod.MAX_SOURCE_BYTES
+    assert smap["wtmp_reboots"]["truncated"] is True
+    assert len(smap["wtmp_reboots"]["data"].encode("utf-8")) <= mod.MAX_SOURCE_BYTES
+
+
+def test_total_payload_cap_enforced():
+    mod = _load_service_module()
+    fake_bundle = {
+        "platform": "linux",
+        "boot_id": "b1",
+        "previous_boot_id": None,
+        "collected_at": "2026-12-30T00:00:00Z",
+        "privileged_helper_used": True,
+        "os_clean_shutdown": None,
+        "dmi_bios": {},
+        "power_snapshot": {},
+        "sources": [
+            {
+                "name": f"src_{i}",
+                "status": "ok",
+                "byte_size": 500_000,
+                "truncated": False,
+                "note": "",
+                "content_type": "text",
+                "data": "A" * 500_000,
+            }
+            for i in range(6)
+        ],
+    }
+    with patch.object(mod, "collect_boot_evidence", return_value=fake_bundle):
+        raw = mod.collect_boot_evidence_json()
+    assert len(raw.encode("utf-8")) <= mod.MAX_TOTAL_BYTES
+    parsed = json.loads(raw)
+    assert any(s["truncated"] for s in parsed["sources"])

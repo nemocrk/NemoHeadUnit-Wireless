@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""
+boot_diag_service.py — Read-only D-Bus system service for privileged boot/firmware diagnostics.
+
+Self-contained (stdlib + lazy dbus-python/GLib only; zero imports from writable user dirs).
+Exposes org.nemo.BootDiag / /org/nemo/BootDiag / CollectBootEvidence() -> s.
+"""
+
+import base64
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [boot_diag_service] %(levelname)s %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+log = logging.getLogger("boot_diag_service")
+
+BUS_NAME = "org.nemo.BootDiag"
+OBJECT_PATH = "/org/nemo/BootDiag"
+INTERFACE = "org.nemo.BootDiag"
+POLKIT_ACTION = "org.nemo.bootdiag.collect"
+
+MAX_SOURCE_BYTES = 262_144
+MAX_BERT_BYTES = 65_536
+MAX_PSTORE_FILES = 8
+MAX_TOTAL_BYTES = 2 * 1024 * 1024
+
+_CLEAN_SHUTDOWN_RE = re.compile(
+    r"Reached target.*(Shutdown|Power-Off|Reboot)|System is (powering down|rebooting)",
+    re.IGNORECASE,
+)
+_WTMP_SHUTDOWN_RE = re.compile(r"^shutdown\s+system down", re.MULTILINE)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _truncate_text(text: str, limit: int = MAX_SOURCE_BYTES) -> tuple[str, int, bool]:
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= limit:
+        return text, len(raw), False
+    return raw[-limit:].decode("utf-8", errors="ignore"), len(raw), True
+
+
+def _source(
+    name: str,
+    status: str,
+    data=None,
+    content_type: str = "text",
+    note: str = "",
+    truncated: bool = False,
+    byte_size: int = 0,
+) -> dict:
+    return {
+        "name": name,
+        "status": status,
+        "byte_size": byte_size,
+        "truncated": truncated,
+        "note": note,
+        "content_type": content_type,
+        "data": data,
+    }
+
+
+def _read_text(path: Path) -> tuple[str, str]:
+    try:
+        return "ok", path.read_text(encoding="utf-8", errors="replace").strip()
+    except PermissionError:
+        return "permission_denied", ""
+    except FileNotFoundError:
+        return "unavailable", ""
+    except OSError as exc:
+        return "error", str(exc)
+
+
+def _run_cmd(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return res.returncode, res.stdout, res.stderr
+    except FileNotFoundError:
+        return 127, "", f"command not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timeout after {timeout}s"
+    except PermissionError as exc:
+        return 13, "", str(exc)
+    except UnicodeDecodeError as exc:
+        return 1, "", str(exc)
+    except OSError as exc:
+        return 1, "", str(exc)
+
+
+def _parse_bert(raw: bytes) -> dict:
+    if len(raw) < 48:
+        return {
+            "signature": "",
+            "length": len(raw),
+            "raw_data_length": 0,
+            "region_address": 0,
+            "raw_b64": base64.b64encode(raw).decode("ascii"),
+        }
+    return {
+        "signature": raw[:4].decode("ascii", errors="ignore"),
+        "length": struct.unpack_from("<I", raw, 4)[0],
+        "raw_data_length": struct.unpack_from("<I", raw, 36)[0],
+        "region_address": struct.unpack_from("<Q", raw, 40)[0],
+        "raw_b64": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+def _read_power() -> dict:
+    root = Path("/sys/class/power_supply")
+    info = {"has_battery": False, "capacity": None, "status": "No Battery", "ac_online": None}
+    if not root.is_dir():
+        return info
+    mains, bats = [], []
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir():
+            continue
+        _, dtype = _read_text(entry / "type")
+        if dtype == "Mains":
+            _, val = _read_text(entry / "online")
+            mains.append((entry.name, int(val) if val.isdigit() else None))
+        elif dtype == "Battery":
+            _, pres = _read_text(entry / "present")
+            if pres in ("", "1"):
+                bats.append(entry)
+    if mains:
+        # Prefer AC0 / non-ADP1 mains (HP Omni 10 ACPI ADP1 stays stuck online when AVBL=0)
+        mains.sort(key=lambda item: (item[0] == "ADP1", item[0]))
+        if mains[0][1] in (0, 1):
+            info["ac_online"] = mains[0][1] == 1
+    if bats:
+        info["has_battery"] = True
+        _, cap = _read_text(bats[0] / "capacity")
+        if cap.isdigit():
+            info["capacity"] = int(cap)
+        _, st = _read_text(bats[0] / "status")
+        if st:
+            info["status"] = st
+    return info
+
+
+def collect_boot_evidence() -> dict:
+    sources: list[dict] = []
+    st, boot_id_raw = _read_text(Path("/proc/sys/kernel/random/boot_id"))
+    boot_id_raw = boot_id_raw if st == "ok" and boot_id_raw else "unknown"
+    boot_id, boot_id_sz, boot_id_trunc = _truncate_text(boot_id_raw)
+    sources.append(_source("boot_id", st, boot_id, truncated=boot_id_trunc, byte_size=boot_id_sz))
+
+    volatile_journal = not Path("/var/log/journal").exists()
+    prev_boot_id = None
+    rc, jboots_out, jboots_err = _run_cmd(["journalctl", "--list-boots", "--output=json", "--no-pager"])
+    if rc == 0 and jboots_out.strip():
+        try:
+            boots_list = json.loads(jboots_out)
+            raw_sz = len(jboots_out.encode("utf-8", errors="replace"))
+            if isinstance(boots_list, list):
+                if len(boots_list) >= 2 and isinstance(boots_list[-2], dict):
+                    prev_boot_id = boots_list[-2].get("boot_id")
+                    volatile_journal = False
+                jboots_trunc = False
+                if raw_sz > MAX_SOURCE_BYTES:
+                    jboots_trunc = True
+                    while len(boots_list) > 1 and len(json.dumps(boots_list).encode("utf-8")) > MAX_SOURCE_BYTES:
+                        boots_list.pop(0)
+                    if len(json.dumps(boots_list).encode("utf-8")) > MAX_SOURCE_BYTES:
+                        boots_list = []
+                sources.append(
+                    _source(
+                        "journal_boots",
+                        "ok",
+                        boots_list,
+                        content_type="json",
+                        truncated=jboots_trunc,
+                        byte_size=raw_sz,
+                    )
+                )
+            else:
+                txt, sz, trunc = _truncate_text(jboots_out)
+                sources.append(_source("journal_boots", "ok", txt, truncated=trunc, byte_size=sz))
+        except json.JSONDecodeError:
+            txt, sz, trunc = _truncate_text(jboots_out)
+            sources.append(_source("journal_boots", "ok", txt, truncated=trunc, byte_size=sz))
+    else:
+        note = "Persistent journald not enabled" if volatile_journal else jboots_err.strip()
+        sources.append(_source("journal_boots", "unavailable", None, note=note))
+
+    rc, wtmp_out, wtmp_err = _run_cmd(["last", "-x", "-n", "6", "shutdown", "reboot"])
+    wtmp_text = ""
+    if rc == 0:
+        wtmp_text, wtmp_sz, wtmp_trunc = _truncate_text(wtmp_out)
+        sources.append(_source("wtmp_reboots", "ok", wtmp_text, truncated=wtmp_trunc, byte_size=wtmp_sz))
+    else:
+        sources.append(_source("wtmp_reboots", "unavailable", None, note=wtmp_err.strip()))
+
+    journal_prev_tail = ""
+    if not volatile_journal:
+        for sname, args in (
+            ("journal_prev_errors", ["journalctl", "-b", "-1", "-p", "0..4", "--no-pager", "-n", "1000"]),
+            ("journal_prev_tail", ["journalctl", "-b", "-1", "--no-pager", "-n", "200"]),
+        ):
+            rc, out, err = _run_cmd(args)
+            if rc == 0:
+                txt, sz, trunc = _truncate_text(out)
+                sources.append(_source(sname, "ok", txt, truncated=trunc, byte_size=sz))
+                if sname == "journal_prev_tail":
+                    journal_prev_tail = txt
+            else:
+                sources.append(_source(sname, "unavailable", None, note=err.strip()))
+    else:
+        for fb in (Path("/var/log/kern.log.1"), Path("/var/log/syslog.1")):
+            if fb.exists():
+                try:
+                    with open(fb, "rb") as fh:
+                        fh.seek(0, os.SEEK_END)
+                        size = fh.tell()
+                        truncated = size > MAX_SOURCE_BYTES
+                        fh.seek(max(0, size - MAX_SOURCE_BYTES))
+                        raw = fh.read(MAX_SOURCE_BYTES)
+                    txt = raw.decode("utf-8", errors="replace").strip()
+                    sources.append(
+                        _source(
+                            "syslog_fallback",
+                            "ok",
+                            txt,
+                            truncated=truncated,
+                            note=str(fb),
+                            byte_size=size,
+                        )
+                    )
+                except PermissionError:
+                    sources.append(_source("syslog_fallback", "permission_denied", None, note=str(fb)))
+                except OSError as exc:
+                    sources.append(_source("syslog_fallback", "error", None, note=f"{fb}: {exc}"))
+                break
+
+    rc, kout, kerr = _run_cmd(["journalctl", "-b", "0", "-k", "-p", "0..4", "--no-pager", "-n", "500"])
+    if rc != 0:
+        rc, kout, kerr = _run_cmd(["dmesg", "--level=emerg,alert,crit,err,warn"])
+    if rc == 0:
+        txt, sz, trunc = _truncate_text(kout)
+        sources.append(_source("kernel_curr_errors", "ok", txt, truncated=trunc, byte_size=sz))
+    else:
+        sources.append(_source("kernel_curr_errors", "unavailable", None, note=kerr.strip()))
+
+    pstore_dir = Path("/sys/fs/pstore")
+    if pstore_dir.is_dir():
+        try:
+            entries = sorted(
+                (p for p in pstore_dir.iterdir() if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:MAX_PSTORE_FILES]
+            payload: Optional[dict[str, str]] = {}
+            total_sz = 0
+            pstore_truncated = False
+            for entry in entries:
+                remaining = MAX_SOURCE_BYTES - total_sz
+                if remaining <= 0:
+                    pstore_truncated = True
+                    break
+                try:
+                    with open(entry, "rb") as fh:
+                        raw = fh.read(remaining + 1)
+                except PermissionError:
+                    sources.append(_source("pstore", "permission_denied", None, note=f"Cannot read {entry.name}"))
+                    payload = None
+                    break
+                if len(raw) > remaining:
+                    raw = raw[:remaining]
+                    pstore_truncated = True
+                assert payload is not None
+                payload[entry.name] = raw.decode("utf-8", errors="replace")
+                total_sz += len(raw)
+                if pstore_truncated:
+                    break
+            if payload is not None:
+                sources.append(
+                    _source(
+                        "pstore",
+                        "ok",
+                        payload,
+                        content_type="json",
+                        truncated=pstore_truncated,
+                        byte_size=total_sz,
+                    )
+                )
+        except OSError as exc:
+            sources.append(_source("pstore", "error", None, note=str(exc)))
+    else:
+        sources.append(_source("pstore", "unavailable", None, note="/sys/fs/pstore absent"))
+
+    bert_path = Path("/sys/firmware/acpi/tables/BERT")
+    if bert_path.exists():
+        try:
+            with open(bert_path, "rb") as fh:
+                raw = fh.read(MAX_BERT_BYTES + 1)
+            bert_truncated = len(raw) > MAX_BERT_BYTES
+            if bert_truncated:
+                raw = raw[:MAX_BERT_BYTES]
+            sources.append(
+                _source(
+                    "acpi_bert",
+                    "ok",
+                    _parse_bert(raw),
+                    content_type="json",
+                    truncated=bert_truncated,
+                    byte_size=len(raw),
+                )
+            )
+        except PermissionError:
+            sources.append(_source("acpi_bert", "permission_denied", None, note="Requires root to read ACPI BERT"))
+        except OSError as exc:
+            sources.append(_source("acpi_bert", "error", None, note=str(exc)))
+    else:
+        sources.append(_source("acpi_bert", "unavailable", None, note="BERT table absent"))
+
+    efi_dir = Path("/sys/firmware/efi/efivars")
+    if efi_dir.is_dir():
+        try:
+            hits = [{"name": p.name, "size": p.stat().st_size} for p in sorted(efi_dir.glob("dump-type*"))]
+            sources.append(_source("efi_crash_vars", "ok", hits, content_type="json", byte_size=len(json.dumps(hits))))
+        except OSError as exc:
+            sources.append(_source("efi_crash_vars", "error", None, note=str(exc)))
+    else:
+        sources.append(_source("efi_crash_vars", "unavailable", None, note="efivars absent"))
+
+    dmi_bios = {}
+    for key in ("sys_vendor", "product_name", "bios_version", "bios_date", "board_name"):
+        dst, dval = _read_text(Path("/sys/class/dmi/id") / key)
+        if dst == "ok" and dval:
+            dmi_bios[key] = dval
+    sources.append(_source("dmi_bios", "ok" if dmi_bios else "unavailable", dmi_bios, content_type="json", byte_size=len(json.dumps(dmi_bios))))
+
+    if shutil.which("coredumpctl"):
+        rc, cout, cerr = _run_cmd(["coredumpctl", "list", "--since", "-24h", "--no-pager"])
+        if rc == 0:
+            txt, sz, trunc = _truncate_text(cout)
+            sources.append(_source("coredumps_meta", "ok", txt, truncated=trunc, byte_size=sz))
+        else:
+            sources.append(_source("coredumps_meta", "unavailable", None, note=cerr.strip()))
+    else:
+        sources.append(_source("coredumps_meta", "unavailable", None, note="coredumpctl unavailable"))
+
+    pwr = _read_power()
+    sources.append(_source("power_supply", "ok", pwr, content_type="json", byte_size=len(json.dumps(pwr))))
+
+    clean: Optional[bool]
+    if journal_prev_tail and _CLEAN_SHUTDOWN_RE.search(journal_prev_tail):
+        clean = True
+    elif wtmp_text and _WTMP_SHUTDOWN_RE.search(wtmp_text):
+        clean = True
+    elif volatile_journal:
+        clean = None
+    elif journal_prev_tail:
+        clean = False
+    else:
+        clean = None
+
+    return {
+        "platform": "linux",
+        "boot_id": boot_id,
+        "previous_boot_id": prev_boot_id,
+        "collected_at": _now_iso(),
+        "privileged_helper_used": True,
+        "os_clean_shutdown": clean,
+        "dmi_bios": dmi_bios,
+        "power_snapshot": pwr,
+        "sources": sources,
+    }
+
+
+def collect_boot_evidence_json() -> str:
+    bundle = collect_boot_evidence()
+    encoded = json.dumps(bundle)
+    while len(encoded.encode("utf-8")) > MAX_TOTAL_BYTES:
+        largest = max(
+            (s for s in bundle["sources"] if isinstance(s.get("data"), str) and s["data"]),
+            key=lambda s: len(s["data"]),
+            default=None,
+        )
+        if largest is not None:
+            keep = len(largest["data"]) // 2
+            largest["data"] = largest["data"][len(largest["data"]) - keep:] if keep > 0 else ""
+            largest["truncated"] = True
+            largest["note"] = "Trimmed to enforce 2MB IPC payload limit"
+            encoded = json.dumps(bundle)
+            continue
+
+        largest_coll = max(
+            (s for s in bundle["sources"] if isinstance(s.get("data"), (dict, list)) and s["data"]),
+            key=lambda s: len(json.dumps(s["data"])),
+            default=None,
+        )
+        if largest_coll is None:
+            break
+        if isinstance(largest_coll["data"], list):
+            largest_coll["data"] = largest_coll["data"][len(largest_coll["data"]) // 2:] if len(largest_coll["data"]) > 1 else []
+        else:
+            keys = list(largest_coll["data"].keys())
+            for k in keys[len(keys) // 2:]:
+                largest_coll["data"].pop(k, None)
+        largest_coll["truncated"] = True
+        largest_coll["note"] = "Trimmed to enforce 2MB IPC payload limit"
+        encoded = json.dumps(bundle)
+    return encoded
+
+
+def main() -> None:
+    import dbus
+    import dbus.mainloop.glib
+    import dbus.service
+    from gi.repository import GLib
+
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    bus_name = dbus.service.BusName(BUS_NAME, bus)
+
+    def _authorize(sender: str) -> bool:
+        try:
+            polkit = dbus.Interface(
+                bus.get_object("org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority"),
+                "org.freedesktop.PolicyKit1.Authority",
+            )
+            subject = ("system-bus-name", {"name": sender})
+            res = polkit.CheckAuthorization(subject, POLKIT_ACTION, {}, 0, "")
+            return bool(res[0])
+        except Exception as exc:
+            log.warning("Polkit check failed: %s", exc)
+            return False
+
+    class BootDiagService(dbus.service.Object):
+        @dbus.service.method(INTERFACE, in_signature="", out_signature="s", sender_keyword="sender")
+        def CollectBootEvidence(self, sender=None):
+            if sender and not _authorize(sender):
+                raise dbus.exceptions.DBusException(
+                    "Not authorized for org.nemo.bootdiag.collect",
+                    name="org.nemo.BootDiag.Error.AccessDenied",
+                )
+            return collect_boot_evidence_json()
+
+    BootDiagService(bus, OBJECT_PATH)
+    _ = bus_name
+    loop = GLib.MainLoop()
+
+    def _stop(_sig, _frame):
+        loop.quit()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    log.info("org.nemo.BootDiag active on %s", OBJECT_PATH)
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()
