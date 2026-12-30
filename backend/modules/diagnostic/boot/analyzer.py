@@ -14,7 +14,8 @@ _BENIGN_ACPI_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PANIC_RE = re.compile(r"Kernel panic|Oops:|BUG:", re.IGNORECASE)
+_PANIC_RE = re.compile(r"Kernel panic|BUG:", re.IGNORECASE)
+_OOPS_RE = re.compile(r"Oops:", re.IGNORECASE)
 _CALL_TRACE_RE = re.compile(r"Call Trace:", re.IGNORECASE)
 _THERMAL_RE = re.compile(r"critical temperature reached|THERMTRIP|thermal_zone.*shutting down", re.IGNORECASE)
 _WATCHDOG_RE = re.compile(r"watchdog:.*did not stop|iTCO_wdt.*reset|watchdog timeout", re.IGNORECASE)
@@ -75,6 +76,17 @@ def _make_finding(
         "suggested_action": suggested_action,
         "evidence_refs": refs[:5],
     }
+
+
+def _boot_window_phrase(refs: list[dict]) -> str:
+    sources = {str(r.get("source", "")) for r in refs if isinstance(r, dict)}
+    has_curr = "kernel_curr_errors" in sources
+    has_prev = bool(sources - {"kernel_curr_errors"})
+    if has_curr and has_prev:
+        return "during both the previous and current boots"
+    if has_curr:
+        return "during the current boot"
+    return "during the previous boot"
 
 
 def _collect_text_sources(smap: dict[str, dict]) -> list[tuple[str, str]]:
@@ -160,9 +172,10 @@ def analyze(evidence: dict, last_session: Optional[dict], recent_boots: list[dic
             benign_refs,
         ))
 
-    # 2. Linux panic / Oops / pstore + 3. Windows Event Viewer events
+    # 2. Linux panic / Oops / Call Trace / pstore + 3. Windows Event Viewer events
     panic_refs = _collect_text_refs(text_sources, _PANIC_RE)
-    call_trace_refs = _collect_text_refs(text_sources, _CALL_TRACE_RE) if not panic_refs else []
+    oops_refs = _collect_text_refs(text_sources, _OOPS_RE) if not panic_refs else []
+    call_trace_refs = _collect_text_refs(text_sources, _CALL_TRACE_RE) if (not panic_refs and not oops_refs) else []
     win_sys = smap.get("win_system_events", {}).get("data")
     win_events = win_sys if isinstance(win_sys, list) else []
     win_app = smap.get("win_app_events", {}).get("data")
@@ -172,18 +185,29 @@ def analyze(evidence: dict, last_session: Optional[dict], recent_boots: list[dic
     panic_refs.extend(win_panic_refs)
 
     if panic_refs:
+        when = _boot_window_phrase(panic_refs)
         findings.append(_make_finding(
             "kernel_panic_or_bsod", "kernel", "critical", 0.95,
             "Kernel Panic / BSOD Detected",
-            "System experienced a fatal kernel crash or Windows stop error during the previous boot.",
+            f"System experienced a fatal kernel crash or Windows stop error {when}.",
             "Export the ZIP bundle and inspect the panic trace / BugCheck code.",
             panic_refs,
         ))
+    elif oops_refs:
+        when = _boot_window_phrase(oops_refs)
+        findings.append(_make_finding(
+            "kernel_oops_nonfatal", "kernel", "warning", 0.85,
+            "Kernel Oops (Non-Fatal Thread Crash)",
+            f"A kernel thread hit an Oops {when}, but the OS continued running.",
+            "Export the ZIP bundle and inspect the faulting kernel module or IRQ handler.",
+            oops_refs,
+        ))
     elif call_trace_refs:
+        when = _boot_window_phrase(call_trace_refs)
         findings.append(_make_finding(
             "kernel_call_trace", "kernel", "warning", 0.7,
             "Kernel Warning / Call Trace",
-            "Kernel logged a non-fatal call trace (e.g., driver warning or module unload) during the previous boot.",
+            f"Kernel logged a non-fatal call trace (e.g., driver warning or module unload) {when}.",
             "Export the ZIP bundle to inspect the offending driver stack trace if instability occurs.",
             call_trace_refs,
         ))

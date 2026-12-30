@@ -447,6 +447,11 @@ def run(argv: list[str] | None = None):
             except Exception:
                 pass
         log.info("Backend orchestrator stopped.")
+        try:
+            from loguru import logger as _root_logger
+            _root_logger.complete()
+        except Exception:
+            pass
         os._exit(0)
 
     gui_module = next((m for m in modules if m.parent.name == "qt6_gui"), None)

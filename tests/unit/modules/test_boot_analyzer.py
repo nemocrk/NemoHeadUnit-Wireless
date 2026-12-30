@@ -221,4 +221,21 @@ def test_bare_call_trace_is_warning_not_critical_panic():
     assert rep["status"] == "anomaly"
     assert rep["findings"][0]["rule_id"] == "kernel_call_trace"
     assert rep["findings"][0]["severity"] == "warning"
+    assert "previous boot" in rep["findings"][0]["summary"].lower()
+
+
+def test_current_boot_nonfatal_oops_says_current_boot_and_is_warning():
+    ev = _base_evidence(
+        os_clean_shutdown=True,
+        sources=[
+            _src("kernel_curr_errors", "Oops: 0002 [#1] SMP NOPTI\ncrystalcove_gpio_irq_handler+0x10b/0x150"),
+        ],
+    )
+    rep = analyze(ev, {"session_id": "s1", "clean_exit": True}, [])
+    assert rep["should_alert"] is True
+    assert rep["status"] == "anomaly"
+    assert rep["findings"][0]["rule_id"] == "kernel_oops_nonfatal"
+    assert rep["findings"][0]["severity"] == "warning"
+    assert "current boot" in rep["findings"][0]["summary"].lower()
+    assert "previous boot" not in rep["findings"][0]["summary"].lower()
 

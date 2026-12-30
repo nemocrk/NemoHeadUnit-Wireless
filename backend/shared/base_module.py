@@ -552,11 +552,12 @@ class BaseBackendModule(ABC):
             self.log.info(f"Signal {signum} received, shutting down...")
             main_task.cancel()
 
-        try:
-            signal.signal(signal.SIGINT, _signal_handler)
-            signal.signal(signal.SIGTERM, _signal_handler)
-        except (ValueError, AttributeError):
-            pass
+        if os.environ.get("NEMO_EXECUTION_MODE") != "multithreading":
+            try:
+                signal.signal(signal.SIGINT, _signal_handler)
+                signal.signal(signal.SIGTERM, _signal_handler)
+            except (ValueError, AttributeError):
+                pass
 
         try:
             loop.run_until_complete(main_task)

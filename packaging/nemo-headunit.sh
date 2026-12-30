@@ -303,10 +303,14 @@ cleanup() {
     trap '' INT TERM HUP EXIT
     echo "[nemo-headunit] Shutting down backend (PID: ${BACKEND_PID}, reason: ${sig})..."
     kill -TERM "${BACKEND_PID}" 2>/dev/null || true
-    wait "${BACKEND_PID}" 2>/dev/null || true
+    local backend_rc=0
+    wait "${BACKEND_PID}" 2>/dev/null || backend_rc=$?
+    echo "[nemo-headunit] Backend exited with status ${backend_rc}"
 
-    # Clean up any orphaned AP state on exit/crash
-    busctl call org.nemo.APManager /org/nemo/APManager org.nemo.APManager Stop 2>/dev/null || true
+    # Clean up any orphaned AP state only if APManager is already active (never auto-activate during shutdown)
+    if systemctl is-active --quiet org.nemo.APManager.service 2>/dev/null; then
+        busctl --auto-start=false call org.nemo.APManager /org/nemo/APManager org.nemo.APManager Stop 2>/dev/null || true
+    fi
 
     # Stop display server if we started it
     if [ -n "${DISPLAY_SERVER_PID}" ]; then
