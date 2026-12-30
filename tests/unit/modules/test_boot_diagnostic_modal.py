@@ -231,6 +231,22 @@ def test_main_window_boot_diag_modal_layering_resize_and_reopen(app):
         win.diagnostics_drawer.btn_boot_view.click()
         assert not win.boot_diag_modal.isHidden()
         assert not win.boot_diag_modal._timer.isActive()
+
+        # Touch debug overlay defaults OFF, toggles ON/OFF via diagnostics drawer, and clears on OFF
+        assert win._touch_debug_enabled is False
+        assert win.touch_debug_overlay.isHidden()
+        assert win.diagnostics_drawer.btn_touch_debug.isChecked() is False
+        win.diagnostics_drawer.btn_touch_debug.click()
+        assert win._touch_debug_enabled is True
+        assert not win.touch_debug_overlay.isHidden()
+        assert win.diagnostics_drawer.btn_touch_debug.text() == "ON"
+        win.touch_debug_overlay.add_tap(QPointF(100.0, 200.0).toPoint())
+        assert len(win.touch_debug_overlay.taps) == 1
+        win.diagnostics_drawer.btn_touch_debug.click()
+        assert win._touch_debug_enabled is False
+        assert win.touch_debug_overlay.isHidden()
+        assert win.diagnostics_drawer.btn_touch_debug.text() == "OFF"
+        assert len(win.touch_debug_overlay.taps) == 0
     finally:
         win.close()
 

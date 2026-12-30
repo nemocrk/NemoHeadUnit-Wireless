@@ -14,7 +14,7 @@ Manages stacked layout:
 import logging
 from pathlib import Path
 from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QIcon
+from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPen
 from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow, QVBoxLayout, QWidget
 
 from .analog_clock import AnalogClockWidget
@@ -129,6 +129,11 @@ class MainWindow(QMainWindow):
         self._last_boot_payload: dict | None = None
         self.boot_diag_modal = BootDiagnosticModalWidget(self.central_widget)
 
+        # 9. Optional Touch Input Debug Overlay (default OFF; toggled from Diagnostics drawer)
+        self._touch_debug_enabled = False
+        self.touch_debug_overlay = TouchDebugOverlayWidget(self.central_widget)
+        self.touch_debug_overlay.hide()
+
         self._connect_signals()
 
         app = QApplication.instance()
@@ -160,6 +165,7 @@ class MainWindow(QMainWindow):
         self.logs_drawer.close_clicked.connect(self.logs_drawer.hide)
         self.diagnostics_drawer.close_clicked.connect(self.diagnostics_drawer.hide)
         self.diagnostics_drawer.view_boot_report_requested.connect(self._on_view_boot_report_requested)
+        self.diagnostics_drawer.touch_debug_toggled.connect(self.set_touch_debug_enabled)
 
         # Phone signals
         self.phone_drawer.call_action_triggered.connect(self.phone_action_requested.emit)
@@ -173,6 +179,19 @@ class MainWindow(QMainWindow):
 
         # Clock Home Screen signals
         self.clock_widget.connect_phone_clicked.connect(lambda: self._toggle_drawer(self.bluetooth_drawer))
+
+    def set_touch_debug_enabled(self, enabled: bool):
+        """Enable or disable the transparent touch feedback overlay (white X + drag trail)."""
+        self._touch_debug_enabled = bool(enabled)
+        if not hasattr(self, "touch_debug_overlay") or not self.touch_debug_overlay:
+            return
+        if self._touch_debug_enabled:
+            self.touch_debug_overlay.setGeometry(0, 0, self.width(), self.height())
+            self.touch_debug_overlay.show()
+            self.touch_debug_overlay.raise_()
+        else:
+            self.touch_debug_overlay.clear()
+            self.touch_debug_overlay.hide()
 
     def _on_view_boot_report_requested(self):
         if self._last_boot_payload and self._last_boot_payload.get("ready"):
@@ -255,6 +274,25 @@ class MainWindow(QMainWindow):
             elif key == Qt.Key.Key_VolumeMute:
                 self._on_hardware_volume_key("mute")
                 return True
+        if self._touch_debug_enabled and hasattr(self, "touch_debug_overlay") and self.touch_debug_overlay:
+            ev_type = event.type()
+            if (
+                ev_type == QEvent.Type.MouseButtonPress
+                and isinstance(obj, QWidget)
+                and obj.window() is self
+            ):
+                lpos = self.central_widget.mapFromGlobal(event.globalPosition().toPoint())
+                self.touch_debug_overlay.add_tap(lpos)
+                self.touch_debug_overlay.raise_()
+            elif (
+                ev_type == QEvent.Type.MouseMove
+                and event.buttons() != Qt.MouseButton.NoButton
+                and isinstance(obj, QWidget)
+                and obj.window() is self
+            ):
+                lpos = self.central_widget.mapFromGlobal(event.globalPosition().toPoint())
+                self.touch_debug_overlay.add_dot(lpos)
+                self.touch_debug_overlay.raise_()
         return super().eventFilter(obj, event)
 
     def keyPressEvent(self, event):
@@ -348,6 +386,12 @@ class MainWindow(QMainWindow):
         if hasattr(self, "boot_diag_modal") and self.boot_diag_modal:
             self.boot_diag_modal.setGeometry(0, 0, w, draw_h)
 
+        # Optional transparent touch debug overlay (full window)
+        if hasattr(self, "touch_debug_overlay") and self.touch_debug_overlay:
+            self.touch_debug_overlay.setGeometry(0, 0, w, h)
+            if self._touch_debug_enabled:
+                self.touch_debug_overlay.raise_()
+
     def _relayout_dashboard(self, w: int, h: int):
         """Cockpit 2x2 Grid Layout for Connected/Clock Screen ensuring all widgets are displayed."""
         self.disconnected_screen.setGeometry(0, 0, w, h)
@@ -436,3 +480,63 @@ class MainWindow(QMainWindow):
                 pass
         self.close_app_requested.emit()
         super().closeEvent(event)
+
+
+class TouchDebugOverlayWidget(QWidget):
+    """Transparent overlay rendering recent taps (white X + coords) and drag trails."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("touch-debug-overlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.taps: list = []
+        self.dots: list = []
+
+    def add_tap(self, pt):
+        self.taps.append(pt)
+        if len(self.taps) > 10:
+            self.taps = self.taps[-10:]
+        self.update()
+
+    def add_dot(self, pt):
+        self.dots.append(pt)
+        if len(self.dots) > 300:
+            self.dots = self.dots[-300:]
+        self.update()
+
+    def clear(self):
+        self.taps.clear()
+        self.dots.clear()
+        self.update()
+
+    def paintEvent(self, event):
+        if not self.taps and not self.dots:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        for pt in self.dots:
+            painter.setPen(QPen(QColor(0, 0, 0, 180), 5))
+            painter.drawPoint(pt)
+            painter.setPen(QPen(QColor(255, 255, 255, 220), 3))
+            painter.drawPoint(pt)
+        font = QFont()
+        font.setPointSize(9)
+        font.setBold(True)
+        painter.setFont(font)
+        for idx, pt in enumerate(self.taps):
+            x, y = pt.x(), pt.y()
+            size = 10
+            painter.setPen(QPen(QColor(0, 0, 0, 220), 5))
+            painter.drawLine(x - size, y - size, x + size, y + size)
+            painter.drawLine(x - size, y + size, x + size, y - size)
+            painter.setPen(QPen(QColor(255, 255, 255), 2 if idx < len(self.taps) - 1 else 3))
+            painter.drawLine(x - size, y - size, x + size, y + size)
+            painter.drawLine(x - size, y + size, x + size, y - size)
+            txt = f"({x},{y})"
+            tx = min(max(4, x - 28), max(4, self.width() - 90))
+            ty = max(16, y - 14)
+            painter.setPen(QPen(QColor(0, 0, 0, 220)))
+            painter.drawText(tx + 1, ty + 1, txt)
+            painter.setPen(QPen(QColor(255, 255, 255)))
+            painter.drawText(tx, ty, txt)

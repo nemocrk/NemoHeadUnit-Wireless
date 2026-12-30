@@ -767,7 +767,8 @@ class CommandBarWidget(QWidget):
         self.layout = QHBoxLayout(self)
         self.layout.setContentsMargins(20, 6, 20, 6)
         self.layout.setSpacing(12)
-        self.layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        self.layout.addStretch(1)
 
         # 1. Home / Clock Button
         self.btn_home = QPushButton(self)
@@ -833,7 +834,8 @@ class CommandBarWidget(QWidget):
         self.in_call_pill.action_triggered.connect(self.call_action_triggered.emit)
         self.layout.addWidget(self.in_call_pill)
 
-        # 10. Menu Drawer Button
+        # 10. Menu Drawer Button (anchored far-right under arc menu, clear of mid-right touch dead strip)
+        self.layout.addStretch(1)
         self.btn_menu = QPushButton(self)
         self.btn_menu.setIcon(make_svg_icon("menu", color="#38bdf8", size=22))
         self.btn_menu.setIconSize(QSize(22, 22))

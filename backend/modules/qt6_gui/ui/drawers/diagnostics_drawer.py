@@ -34,6 +34,7 @@ class DiagnosticsDrawerWidget(QWidget):
     view_boot_report_requested = pyqtSignal()
     boot_rescan_requested = pyqtSignal()
     boot_export_requested = pyqtSignal()
+    touch_debug_toggled = pyqtSignal(bool)
 
     def __init__(self, parent=None, host_port="127.0.0.1:8000"):
         super().__init__(parent)
@@ -285,7 +286,32 @@ class DiagnosticsDrawerWidget(QWidget):
 
         layout.addWidget(video_group)
 
-        # --- SECTION 3: Diagnostic Output Logs ---
+        # --- SECTION 3: Touch Input Diagnostic ---
+        touch_group = QFrame(self)
+        touch_group.setObjectName("touch-diag-card")
+        touch_group.setStyleSheet(
+            "QFrame#touch-diag-card { background-color: rgba(22, 27, 34, 0.7); border: 1px solid #30363d; border-radius: 8px; padding: 10px; }"
+        )
+        touch_layout = QHBoxLayout(touch_group)
+        touch_layout.setContentsMargins(6, 4, 6, 4)
+
+        lbl_touch = QLabel("👆 Touch Feedback Overlay (white X + trail)", self)
+        lbl_touch.setStyleSheet("color: #c9d1d9; font-size: 12px; border: none; padding: 0;")
+        touch_layout.addWidget(lbl_touch, 1)
+
+        self.btn_touch_debug = QPushButton("OFF", self)
+        self.btn_touch_debug.setObjectName("btn-touch-debug-toggle")
+        self.btn_touch_debug.setCheckable(True)
+        self.btn_touch_debug.setChecked(False)
+        self.btn_touch_debug.setStyleSheet(
+            "background-color: #21262d; color: #8b949e; border: 1px solid #30363d; border-radius: 6px; padding: 5px 14px; font-weight: bold; font-size: 11px;"
+        )
+        self.btn_touch_debug.toggled.connect(self._on_touch_debug_toggled)
+        touch_layout.addWidget(self.btn_touch_debug)
+
+        layout.addWidget(touch_group)
+
+        # --- SECTION 4: Diagnostic Output Logs ---
         self.console = QTextEdit(self)
         self.console.setReadOnly(True)
         self.console.document().setMaximumBlockCount(200)
@@ -319,6 +345,18 @@ class DiagnosticsDrawerWidget(QWidget):
         if self.ws:
             self.ws.close()
             self.ws = None
+
+    def _on_touch_debug_toggled(self, checked: bool):
+        self.btn_touch_debug.setText("ON" if checked else "OFF")
+        if checked:
+            self.btn_touch_debug.setStyleSheet(
+                "background-color: #238636; color: #ffffff; border: 1px solid #2ea043; border-radius: 6px; padding: 5px 14px; font-weight: bold; font-size: 11px;"
+            )
+        else:
+            self.btn_touch_debug.setStyleSheet(
+                "background-color: #21262d; color: #8b949e; border: 1px solid #30363d; border-radius: 6px; padding: 5px 14px; font-weight: bold; font-size: 11px;"
+            )
+        self.touch_debug_toggled.emit(bool(checked))
 
     def _fetch_capabilities(self):
         """Fetch audio sinks and decoder list from /api/media/diagnostic/capabilities."""
