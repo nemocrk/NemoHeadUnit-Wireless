@@ -11,11 +11,13 @@ import json
 import logging
 import os
 import re
+import selectors
 import shutil
 import signal
 import struct
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -36,6 +38,8 @@ MAX_SOURCE_BYTES = 262_144
 MAX_BERT_BYTES = 65_536
 MAX_PSTORE_FILES = 8
 MAX_TOTAL_BYTES = 2 * 1024 * 1024
+_MAX_STDERR_BYTES = 16_384
+_STDOUT_BUF_CAP = MAX_SOURCE_BYTES + 64
 
 _CLEAN_SHUTDOWN_RE = re.compile(
     r"Reached target.*(Shutdown|Power-Off|Reboot)|System is (powering down|rebooting)",
@@ -86,27 +90,79 @@ def _read_text(path: Path) -> tuple[str, str]:
         return "error", str(exc)
 
 
+def _terminate_proc(proc: subprocess.Popen) -> None:
+    try:
+        proc.terminate()
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    except OSError:
+        pass
+
+
 def _run_cmd(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
     try:
-        res = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        return res.returncode, res.stdout, res.stderr
     except FileNotFoundError:
         return 127, "", f"command not found: {cmd[0]}"
-    except subprocess.TimeoutExpired:
-        return 124, "", f"timeout after {timeout}s"
     except PermissionError as exc:
         return 13, "", str(exc)
+    except OSError as exc:
+        return 1, "", str(exc)
+
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    sel = selectors.DefaultSelector()
+    assert proc.stdout is not None and proc.stderr is not None
+    sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+    sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+    deadline = time.monotonic() + timeout
+
+    try:
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_proc(proc)
+                return 124, "", f"timeout after {timeout}s"
+            events = sel.select(timeout=remaining)
+            if not events:
+                _terminate_proc(proc)
+                return 124, "", f"timeout after {timeout}s"
+            for key, _ in events:
+                chunk = os.read(key.fileobj.fileno(), 16_384)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                if key.data == "stdout":
+                    stdout_buf.extend(chunk)
+                    if len(stdout_buf) > _STDOUT_BUF_CAP:
+                        del stdout_buf[:-_STDOUT_BUF_CAP]
+                elif len(stderr_buf) < _MAX_STDERR_BYTES:
+                    stderr_buf.extend(chunk[: _MAX_STDERR_BYTES - len(stderr_buf)])
+        rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        out = stdout_buf.decode("utf-8", errors="replace")
+        err = stderr_buf.decode("utf-8", errors="replace")
+        return rc, out, err
+    except subprocess.TimeoutExpired:
+        _terminate_proc(proc)
+        return 124, "", f"timeout after {timeout}s"
     except UnicodeDecodeError as exc:
         return 1, "", str(exc)
     except OSError as exc:
         return 1, "", str(exc)
+    finally:
+        sel.close()
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def _parse_bert(raw: bytes) -> dict:
@@ -181,10 +237,19 @@ def collect_boot_evidence() -> dict:
                 jboots_trunc = False
                 if raw_sz > MAX_SOURCE_BYTES:
                     jboots_trunc = True
-                    while len(boots_list) > 1 and len(json.dumps(boots_list).encode("utf-8")) > MAX_SOURCE_BYTES:
-                        boots_list.pop(0)
-                    if len(json.dumps(boots_list).encode("utf-8")) > MAX_SOURCE_BYTES:
-                        boots_list = []
+                    kept: list = []
+                    budget = MAX_SOURCE_BYTES - 2
+                    for entry in reversed(boots_list):
+                        item_len = len(json.dumps(entry).encode("utf-8"))
+                        sep = 2 if kept else 0
+                        if item_len + sep > budget:
+                            break
+                        kept.append(entry)
+                        budget -= item_len + sep
+                    kept.reverse()
+                    if kept and len(json.dumps(kept).encode("utf-8")) > MAX_SOURCE_BYTES:
+                        kept.pop(0)
+                    boots_list = kept
                 sources.append(
                     _source(
                         "journal_boots",
@@ -452,7 +517,7 @@ def main() -> None:
     class BootDiagService(dbus.service.Object):
         @dbus.service.method(INTERFACE, in_signature="", out_signature="s", sender_keyword="sender")
         def CollectBootEvidence(self, sender=None):
-            if sender and not _authorize(sender):
+            if not sender or not _authorize(sender):
                 raise dbus.exceptions.DBusException(
                     "Not authorized for org.nemo.bootdiag.collect",
                     name="org.nemo.BootDiag.Error.AccessDenied",

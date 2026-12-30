@@ -67,25 +67,40 @@ def test_service_is_strictly_self_contained():
     assert "gi" not in top_level_imports
 
 
-def test_run_cmd_encoding_and_unicode_decode_error():
+def test_run_cmd_bounds_output_handles_encoding_and_timeout():
     mod = _load_service_module()
-    ok_res = MagicMock(returncode=0, stdout="ok", stderr="")
-    with patch.object(mod.subprocess, "run", return_value=ok_res) as mock_run:
-        rc, out, err = mod._run_cmd(["echo", "hi"])
-        assert (rc, out, err) == (0, "ok", "")
-        kwargs = mock_run.call_args.kwargs
-        assert kwargs["encoding"] == "utf-8"
-        assert kwargs["errors"] == "replace"
+    real_popen = mod.subprocess.Popen
+    popen_kwargs = {}
 
-    with patch.object(
-        mod.subprocess,
-        "run",
-        side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
-    ):
-        rc, out, err = mod._run_cmd(["bad-encoding"])
-        assert rc == 1
-        assert out == ""
-        assert "invalid start byte" in err
+    def spy_popen(*args, **kwargs):
+        popen_kwargs.update(kwargs)
+        return real_popen(*args, **kwargs)
+
+    # 1. Invalid UTF-8 bytes replaced cleanly + stdout tail-capped + stderr 16 KB capped + stdin=DEVNULL
+    script = (
+        "import sys; "
+        "sys.stdout.buffer.write(b'HEAD_' + b'A' * 300000 + b'\\xffTAIL_OK'); "
+        "sys.stderr.buffer.write(b'ERR_HEAD_' + b'E' * 32768 + b'ERR_TAIL'); "
+        "sys.exit(0)"
+    )
+    with patch.object(mod.subprocess, "Popen", side_effect=spy_popen):
+        rc, out, err = mod._run_cmd([sys.executable, "-c", script], timeout=5.0)
+
+    assert rc == 0
+    assert popen_kwargs["stdin"] == mod.subprocess.DEVNULL
+    assert "TAIL_OK" in out
+    assert "HEAD_" not in out
+    assert "\ufffd" in out
+    assert len(out.encode("utf-8")) <= mod.MAX_SOURCE_BYTES + 128
+    assert err.startswith("ERR_HEAD_")
+    assert "ERR_TAIL" not in err
+    assert len(err.encode("utf-8")) <= 16_384
+
+    # 2. Timeout terminates subprocess cleanly and returns 124
+    rc_to, out_to, err_to = mod._run_cmd([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.1)
+    assert rc_to == 124
+    assert out_to == ""
+    assert "timeout" in err_to
 
 
 def test_read_power_deprioritizes_adp1(tmp_path):
@@ -252,3 +267,58 @@ def test_total_payload_cap_enforced():
     assert len(raw.encode("utf-8")) <= mod.MAX_TOTAL_BYTES
     parsed = json.loads(raw)
     assert any(s["truncated"] for s in parsed["sources"])
+
+
+def test_dbus_service_rejects_missing_or_unauthorized_sender():
+    import dbus
+    import dbus.service
+    from gi.repository import GLib
+
+    mod = _load_service_module()
+    captured = {}
+
+    class DummyBase:
+        def __init__(self, *args, **kwargs):
+            captured["instance"] = self
+
+    fake_polkit = MagicMock()
+    fake_polkit.CheckAuthorization.return_value = (False, False, {})
+    fake_bus = MagicMock()
+    fake_loop = MagicMock()
+
+    def run_and_capture():
+        return None
+
+    fake_loop.run.side_effect = run_and_capture
+
+    with patch.object(dbus, "SystemBus", return_value=fake_bus), \
+         patch.object(dbus, "Interface", return_value=fake_polkit), \
+         patch.object(dbus.service, "BusName", return_value=MagicMock()), \
+         patch.object(dbus.service, "Object", DummyBase), \
+         patch.object(GLib, "MainLoop", return_value=fake_loop), \
+         patch.object(mod.signal, "signal"):
+        mod.main()
+
+        svc = captured["instance"]
+
+        # Missing sender must fail closed without invoking Polkit or collecting evidence
+        with patch.object(mod, "collect_boot_evidence_json") as mock_collect:
+            with pytest.raises(dbus.exceptions.DBusException):
+                svc.CollectBootEvidence(sender=None)
+            with pytest.raises(dbus.exceptions.DBusException):
+                svc.CollectBootEvidence(sender="")
+            fake_polkit.CheckAuthorization.assert_not_called()
+            mock_collect.assert_not_called()
+
+        # Unauthorized sender must raise AccessDenied
+        with patch.object(mod, "collect_boot_evidence_json") as mock_collect:
+            with pytest.raises(dbus.exceptions.DBusException):
+                svc.CollectBootEvidence(sender=":1.99")
+            fake_polkit.CheckAuthorization.assert_called_once()
+            mock_collect.assert_not_called()
+
+        # Authorized sender succeeds
+        fake_polkit.CheckAuthorization.return_value = (True, False, {})
+        with patch.object(mod, "collect_boot_evidence_json", return_value='{"platform":"linux"}') as mock_collect:
+            assert svc.CollectBootEvidence(sender=":1.99") == '{"platform":"linux"}'
+            mock_collect.assert_called_once()
