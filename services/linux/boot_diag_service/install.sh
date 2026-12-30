@@ -33,14 +33,30 @@ validate_root_owned_path() {
     local target="$1"
     local cur="$target"
     while :; do
-        local info uid mode_oct mode parent
-        info="$(stat -c '%u %a' "${cur}")"
-        uid="${info%% *}"
-        mode_oct="${info##* }"
-        mode=$((8#${mode_oct}))
-        if [ "${uid}" -ne 0 ] || [ $((mode & 8#022)) -ne 0 ]; then
-            echo "Error: '${cur}' (in '${target}') must be owned by root and not group/world-writable (uid=${uid}, mode=${mode_oct})." >&2
-            exit 1
+        local info uid mode_oct mode parent resolved_link
+        if [ -L "${cur}" ]; then
+            uid="$(stat -c '%u' "${cur}")"
+            if [ "${uid}" -ne 0 ]; then
+                echo "Error: symlink '${cur}' (in '${target}') must be owned by root (uid=${uid})." >&2
+                exit 1
+            fi
+            resolved_link="$(readlink -f "${cur}")"
+            if [ -z "${resolved_link}" ] || [ ! -e "${resolved_link}" ]; then
+                echo "Error: symlink '${cur}' (in '${target}') does not resolve to an existing target." >&2
+                exit 1
+            fi
+            if [ "${resolved_link}" != "${cur}" ]; then
+                validate_root_owned_path "${resolved_link}"
+            fi
+        else
+            info="$(stat -c '%u %a' "${cur}")"
+            uid="${info%% *}"
+            mode_oct="${info##* }"
+            mode=$((8#${mode_oct}))
+            if [ "${uid}" -ne 0 ] || [ $((mode & 8#022)) -ne 0 ]; then
+                echo "Error: '${cur}' (in '${target}') must be owned by root and not group/world-writable (uid=${uid}, mode=${mode_oct})." >&2
+                exit 1
+            fi
         fi
         [ "${cur}" = "/" ] && break
         parent="$(dirname "${cur}")"
@@ -54,8 +70,21 @@ if [ "${RESOLVED_PYTHON}" != "${PYTHON_BIN}" ]; then
     validate_root_owned_path "${RESOLVED_PYTHON}"
 fi
 
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "${TMP_DIR}"' EXIT
+# Validate every existing ancestor of INSTALL_DIR before creating directories.
+ANC="${INSTALL_DIR}"
+while [ ! -e "${ANC}" ] && [ "${ANC}" != "/" ]; do
+    ANC="$(dirname "${ANC}")"
+done
+validate_root_owned_path "${ANC}"
+
+STAGED_TMP_FILES=()
+cleanup_tmp_files() {
+    local f
+    for f in "${STAGED_TMP_FILES[@]:-}"; do
+        [ -n "${f}" ] && rm -f "${f}"
+    done
+}
+trap cleanup_tmp_files EXIT
 
 render_exec() {
     local src="$1"
@@ -81,21 +110,33 @@ with open(dst, "w", encoding="utf-8") as fh:
 PYEOF
 }
 
+atomic_install_file() {
+    local src="$1"
+    local dest="$2"
+    local mode="$3"
+    local render="${4:-no}"
+    local dest_dir tmp
+    dest_dir="$(dirname "${dest}")"
+    install -d -o root -g root -m 755 "${dest_dir}"
+    tmp="$(mktemp "${dest_dir}/.tmp.XXXXXX")"
+    STAGED_TMP_FILES+=("${tmp}")
+    if [ "${render}" = "render" ]; then
+        render_exec "${src}" "${tmp}"
+    else
+        cp "${src}" "${tmp}"
+    fi
+    chown root:root "${tmp}"
+    chmod "${mode}" "${tmp}"
+    mv -f "${tmp}" "${dest}"
+}
+
 install -d -o root -g root -m 755 "${INSTALL_DIR}"
-install -o root -g root -m 700 "${SCRIPT_DIR}/boot_diag_service.py" "${INSTALL_DIR}/boot_diag_service.py"
-
-cp "${SCRIPT_DIR}/org.nemo.BootDiag.conf" "${TMP_DIR}/org.nemo.BootDiag.conf"
-install -o root -g root -m 644 "${TMP_DIR}/org.nemo.BootDiag.conf" /etc/dbus-1/system.d/org.nemo.BootDiag.conf
-
+atomic_install_file "${SCRIPT_DIR}/boot_diag_service.py" "${INSTALL_DIR}/boot_diag_service.py" 700
+atomic_install_file "${SCRIPT_DIR}/org.nemo.BootDiag.conf" /etc/dbus-1/system.d/org.nemo.BootDiag.conf 644
 # Lowercase filename matches action ID org.nemo.bootdiag.collect (polkitd 127+ is case-sensitive).
-cp "${SCRIPT_DIR}/org.nemo.BootDiag.policy" "${TMP_DIR}/org.nemo.bootdiag.policy"
-install -o root -g root -m 644 "${TMP_DIR}/org.nemo.bootdiag.policy" /usr/share/polkit-1/actions/org.nemo.bootdiag.policy
-
-render_exec "${SCRIPT_DIR}/org.nemo.BootDiag.dbus-service" "${TMP_DIR}/org.nemo.BootDiag.service"
-install -o root -g root -m 644 "${TMP_DIR}/org.nemo.BootDiag.service" /usr/share/dbus-1/system-services/org.nemo.BootDiag.service
-
-render_exec "${SCRIPT_DIR}/org.nemo.BootDiag.service" "${TMP_DIR}/org.nemo.BootDiag.systemd.service"
-install -o root -g root -m 644 "${TMP_DIR}/org.nemo.BootDiag.systemd.service" /etc/systemd/system/org.nemo.BootDiag.service
+atomic_install_file "${SCRIPT_DIR}/org.nemo.BootDiag.policy" /usr/share/polkit-1/actions/org.nemo.bootdiag.policy 644
+atomic_install_file "${SCRIPT_DIR}/org.nemo.BootDiag.dbus-service" /usr/share/dbus-1/system-services/org.nemo.BootDiag.service 644 render
+atomic_install_file "${SCRIPT_DIR}/org.nemo.BootDiag.service" /etc/systemd/system/org.nemo.BootDiag.service 644 render
 
 systemctl daemon-reload
 systemctl reload dbus || true

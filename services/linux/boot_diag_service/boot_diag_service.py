@@ -101,7 +101,11 @@ def _terminate_proc(proc: subprocess.Popen) -> None:
         pass
 
 
-def _run_cmd(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+def _run_cmd(
+    cmd: list[str],
+    timeout: float = 10.0,
+    max_stdout_bytes: int = _STDOUT_BUF_CAP,
+) -> tuple[int, str, str]:
     try:
         proc = subprocess.Popen(
             cmd,
@@ -116,15 +120,16 @@ def _run_cmd(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
     except OSError as exc:
         return 1, "", str(exc)
 
+    stdout_cap = max(1, max_stdout_bytes)
     stdout_buf = bytearray()
     stderr_buf = bytearray()
     sel = selectors.DefaultSelector()
-    assert proc.stdout is not None and proc.stderr is not None
-    sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
-    sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
     deadline = time.monotonic() + timeout
 
     try:
+        assert proc.stdout is not None and proc.stderr is not None
+        sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+        sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
         while sel.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -141,8 +146,8 @@ def _run_cmd(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
                     continue
                 if key.data == "stdout":
                     stdout_buf.extend(chunk)
-                    if len(stdout_buf) > _STDOUT_BUF_CAP:
-                        del stdout_buf[:-_STDOUT_BUF_CAP]
+                    if len(stdout_buf) > stdout_cap:
+                        del stdout_buf[:-stdout_cap]
                 elif len(stderr_buf) < _MAX_STDERR_BYTES:
                     stderr_buf.extend(chunk[: _MAX_STDERR_BYTES - len(stderr_buf)])
         rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
@@ -155,14 +160,16 @@ def _run_cmd(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
     except UnicodeDecodeError as exc:
         return 1, "", str(exc)
     except OSError as exc:
+        _terminate_proc(proc)
         return 1, "", str(exc)
     finally:
         sel.close()
         for stream in (proc.stdout, proc.stderr):
-            try:
-                stream.close()
-            except OSError:
-                pass
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 def _parse_bert(raw: bytes) -> dict:
@@ -216,6 +223,27 @@ def _read_power() -> dict:
     return info
 
 
+def _recover_json_objects_tail(text: str) -> list[dict]:
+    """Recover complete JSON dict objects from the tail of a sliced JSON array."""
+    stripped = text.rstrip()
+    if not stripped.endswith("]"):
+        return []
+    pos = 0
+    n = len(stripped)
+    while pos < n:
+        idx = stripped.find("{", pos)
+        if idx == -1:
+            return []
+        try:
+            parsed = json.loads("[" + stripped[idx:])
+            if isinstance(parsed, list):
+                return [item for item in parsed if isinstance(item, dict)]
+        except json.JSONDecodeError:
+            pass
+        pos = idx + 1
+    return []
+
+
 def collect_boot_evidence() -> dict:
     sources: list[dict] = []
     st, boot_id_raw = _read_text(Path("/proc/sys/kernel/random/boot_id"))
@@ -225,45 +253,53 @@ def collect_boot_evidence() -> dict:
 
     volatile_journal = not Path("/var/log/journal").exists()
     prev_boot_id = None
-    rc, jboots_out, jboots_err = _run_cmd(["journalctl", "--list-boots", "--output=json", "--no-pager"])
+    rc, jboots_out, jboots_err = _run_cmd(
+        ["journalctl", "--list-boots", "--output=json", "--no-pager"],
+        max_stdout_bytes=MAX_TOTAL_BYTES,
+    )
     if rc == 0 and jboots_out.strip():
+        recovered_tail = False
+        boots_list = None
         try:
             boots_list = json.loads(jboots_out)
-            raw_sz = len(jboots_out.encode("utf-8", errors="replace"))
-            if isinstance(boots_list, list):
-                if len(boots_list) >= 2 and isinstance(boots_list[-2], dict):
-                    prev_boot_id = boots_list[-2].get("boot_id")
-                    volatile_journal = False
-                jboots_trunc = False
-                if raw_sz > MAX_SOURCE_BYTES:
-                    jboots_trunc = True
-                    kept: list = []
-                    budget = MAX_SOURCE_BYTES - 2
-                    for entry in reversed(boots_list):
-                        item_len = len(json.dumps(entry).encode("utf-8"))
-                        sep = 2 if kept else 0
-                        if item_len + sep > budget:
-                            break
-                        kept.append(entry)
-                        budget -= item_len + sep
-                    kept.reverse()
-                    if kept and len(json.dumps(kept).encode("utf-8")) > MAX_SOURCE_BYTES:
-                        kept.pop(0)
-                    boots_list = kept
-                sources.append(
-                    _source(
-                        "journal_boots",
-                        "ok",
-                        boots_list,
-                        content_type="json",
-                        truncated=jboots_trunc,
-                        byte_size=raw_sz,
-                    )
-                )
-            else:
-                txt, sz, trunc = _truncate_text(jboots_out)
-                sources.append(_source("journal_boots", "ok", txt, truncated=trunc, byte_size=sz))
         except json.JSONDecodeError:
+            recovered = _recover_json_objects_tail(jboots_out)
+            if recovered:
+                boots_list = recovered
+                recovered_tail = True
+
+        if isinstance(boots_list, list):
+            if len(boots_list) >= 2 and isinstance(boots_list[-2], dict):
+                prev_boot_id = boots_list[-2].get("boot_id")
+                volatile_journal = False
+            compact_sz = len(json.dumps(boots_list).encode("utf-8"))
+            jboots_trunc = recovered_tail
+            if compact_sz > MAX_SOURCE_BYTES:
+                jboots_trunc = True
+                kept: list = []
+                budget = MAX_SOURCE_BYTES - 2
+                for entry in reversed(boots_list):
+                    item_len = len(json.dumps(entry).encode("utf-8"))
+                    sep = 2 if kept else 0
+                    if item_len + sep > budget:
+                        break
+                    kept.append(entry)
+                    budget -= item_len + sep
+                kept.reverse()
+                if kept and len(json.dumps(kept).encode("utf-8")) > MAX_SOURCE_BYTES:
+                    kept.pop(0)
+                boots_list = kept
+            sources.append(
+                _source(
+                    "journal_boots",
+                    "ok",
+                    boots_list,
+                    content_type="json",
+                    truncated=jboots_trunc,
+                    byte_size=compact_sz,
+                )
+            )
+        else:
             txt, sz, trunc = _truncate_text(jboots_out)
             sources.append(_source("journal_boots", "ok", txt, truncated=trunc, byte_size=sz))
     else:

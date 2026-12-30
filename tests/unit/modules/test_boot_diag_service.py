@@ -172,7 +172,7 @@ def test_bounded_pstore_bert_syslog_and_wtmp_rc_gate(tmp_path):
 
     huge_non_json_boots = "Z" * (mod.MAX_SOURCE_BYTES + 500)
 
-    def fake_run_cmd(cmd, timeout=10.0):
+    def fake_run_cmd(cmd, timeout=10.0, **_kwargs):
         if cmd[:2] == ["journalctl", "--list-boots"]:
             return 0, huge_non_json_boots, ""
         if cmd[:2] == ["last", "-x"]:
@@ -218,7 +218,7 @@ def test_wtmp_and_json_boots_truncation():
     huge_boots_json = json.dumps(huge_boots)
     assert len(huge_boots_json.encode("utf-8")) > mod.MAX_SOURCE_BYTES
 
-    def fake_run_cmd(cmd, timeout=10.0):
+    def fake_run_cmd(cmd, timeout=10.0, **_kwargs):
         if cmd[:2] == ["journalctl", "--list-boots"]:
             return 0, huge_boots_json, ""
         if cmd[:2] == ["last", "-x"]:
@@ -322,3 +322,53 @@ def test_dbus_service_rejects_missing_or_unauthorized_sender():
         with patch.object(mod, "collect_boot_evidence_json", return_value='{"platform":"linux"}') as mock_collect:
             assert svc.CollectBootEvidence(sender=":1.99") == '{"platform":"linux"}'
             mock_collect.assert_called_once()
+
+
+def test_real_run_cmd_journal_boots_large_json_not_sliced_and_tail_recovery(tmp_path):
+    mod = _load_service_module()
+    missing = tmp_path / "missing"
+    orig_path = mod.Path
+    orig_run_cmd = mod._run_cmd
+
+    # Spawn a real python subprocess outputting > 262,208 bytes of JSON boot entries
+    py_json_script = (
+        "import json; "
+        "boots = [{'index': i - 6000, 'boot_id': f'{i:032x}'} for i in range(6000)]; "
+        "out = json.dumps(boots); "
+        "assert len(out.encode()) > 262208; "
+        "print(out)"
+    )
+
+    def real_json_for_boots(cmd, timeout=10.0, max_stdout_bytes=mod._STDOUT_BUF_CAP):
+        if cmd[:2] == ["journalctl", "--list-boots"]:
+            return orig_run_cmd([sys.executable, "-c", py_json_script], timeout=timeout, max_stdout_bytes=max_stdout_bytes)
+        return 1, "", "unavailable"
+
+    def fake_path(arg):
+        s = str(arg)
+        if s in ("/proc/sys/kernel/random/boot_id", "/var/log/journal", "/var/log/kern.log.1",
+                 "/var/log/syslog.1", "/sys/fs/pstore", "/sys/firmware/acpi/tables/BERT",
+                 "/sys/firmware/efi/efivars", "/sys/class/power_supply", "/sys/class/dmi/id"):
+            return missing
+        return orig_path(arg)
+
+    with patch.object(mod, "Path", side_effect=fake_path), \
+         patch.object(mod, "_run_cmd", side_effect=real_json_for_boots), \
+         patch.object(mod.shutil, "which", return_value=None):
+        ev = mod.collect_boot_evidence()
+
+    smap = {s["name"]: s for s in ev["sources"]}
+    assert ev["previous_boot_id"] == f"{5998:032x}"
+    assert smap["journal_boots"]["status"] == "ok"
+    assert smap["journal_boots"]["content_type"] == "json"
+    assert smap["journal_boots"]["truncated"] is True
+    assert isinstance(smap["journal_boots"]["data"], list)
+    assert smap["journal_boots"]["data"][-1]["boot_id"] == f"{5999:032x}"
+    assert len(json.dumps(smap["journal_boots"]["data"]).encode("utf-8")) <= mod.MAX_SOURCE_BYTES
+
+    # Verify tail recovery when raw JSON exceeds even MAX_TOTAL_BYTES and leading '[' is sliced off
+    sliced = json.dumps([{"index": i, "boot_id": f"{i:032x}"} for i in range(20)])[15:]
+    recovered = mod._recover_json_objects_tail(sliced)
+    assert len(recovered) >= 18
+    assert recovered[-2]["boot_id"] == f"{18:032x}"
+    assert mod._recover_json_objects_tail("Z" * 1000) == []
