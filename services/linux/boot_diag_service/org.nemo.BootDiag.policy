@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+  <vendor>NemoHeadUnit</vendor>
+  <action id="org.nemo.bootdiag.collect">
+    <description>Collect read-only boot and firmware diagnostic evidence</description>
+    <message>Authentication is required to read boot and firmware logs.</message>
+    <defaults>
+      <allow_any>yes</allow_any>
+      <allow_inactive>yes</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

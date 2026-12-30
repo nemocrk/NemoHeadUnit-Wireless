@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.nemo.BootDiag
+Exec=/opt/nemo-headunit/env/bin/python /opt/nemo-headunit/services/linux/boot_diag_service/boot_diag_service.py
+User=root
+SystemdService=org.nemo.BootDiag.service
