@@ -364,6 +364,14 @@ def run(argv: list[str] | None = None):
     shutdown_requested = False
     shutdown_reason = "shutdown"
 
+    session_id: str | None = None
+    mark_session_clean_exit = None
+    try:
+        from modules.diagnostic.boot.sentinel import mark_session_started, mark_session_clean_exit
+        session_id = mark_session_started().get("session_id")
+    except Exception as exc:
+        log.debug(f"Boot sentinel start notice: {exc}")
+
     def _signal_handler(signum, frame):
         nonlocal shutdown_requested, shutdown_reason
         shutdown_reason = f"signal_{signum}"
@@ -402,6 +410,11 @@ def run(argv: list[str] | None = None):
     def _shutdown(reason: str = "shutdown"):
         nonlocal shutdown_requested
         shutdown_requested = True
+        if session_id and mark_session_clean_exit is not None:
+            try:
+                mark_session_clean_exit(session_id, reason)
+            except Exception as exc:
+                log.debug(f"Boot sentinel exit notice: {exc}")
         log.info(f"Shutdown requested ({reason}) — stopping modules...")
         if mode == "multithreading" and orch_bus:
             try:
