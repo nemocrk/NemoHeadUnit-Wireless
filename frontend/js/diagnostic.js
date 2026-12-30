@@ -3,8 +3,9 @@
  */
 
 export class DiagnosticWidget {
-    constructor(containerId = 'diagnostics-drawer-content') {
+    constructor(containerId = 'diagnostics-drawer-content', bootDiag = null) {
         this.container = document.getElementById(containerId);
+        this.bootDiag = bootDiag;
         this.ws = null;
         this.initDOM();
     }
@@ -14,6 +15,20 @@ export class DiagnosticWidget {
 
         this.container.innerHTML = `
             <div class="diag-container">
+                <!-- Boot & Crash Diagnostics -->
+                <div class="diag-card" id="boot-health-card">
+                    <div class="boot-diag-drawer-header">
+                        <div class="diag-card-title" style="margin-bottom: 0;">🩺 Last Boot / Shutdown Health</div>
+                        <span id="boot-health-badge" class="boot-diag-badge sev-info">Scanning…</span>
+                    </div>
+                    <div id="boot-health-summary" class="boot-diag-drawer-summary">Checking previous boot logs…</div>
+                    <div class="boot-diag-drawer-actions">
+                        <button class="diag-btn" id="btn-boot-view">View</button>
+                        <button class="diag-btn" id="btn-boot-rescan">Rescan</button>
+                        <button class="diag-btn diag-btn-action" id="btn-boot-export">Export ZIP</button>
+                    </div>
+                </div>
+
                 <!-- Audio Diagnostics -->
                 <div class="diag-card">
                     <div class="diag-card-title">🔊 Audio Pipeline Tests</div>
@@ -81,9 +96,24 @@ export class DiagnosticWidget {
         `;
 
         this.bindEvents();
+        this.bootDiag?.updateDrawerCard();
     }
 
     bindEvents() {
+        document.getElementById('btn-boot-view')?.addEventListener('click', () => {
+            if (this.bootDiag?.payload?.ready) {
+                this.bootDiag.showModal(this.bootDiag.payload, false);
+            } else {
+                this.log('Boot diagnostic report is not ready yet.');
+            }
+        });
+        document.getElementById('btn-boot-rescan')?.addEventListener('click', () => {
+            this.log('Triggering boot diagnostic rescan...');
+            this.bootDiag?.rescan();
+        });
+        document.getElementById('btn-boot-export')?.addEventListener('click', () => {
+            this.bootDiag?.exportZip();
+        });
         document.getElementById('btn-diag-pcm440')?.addEventListener('click', () => {
             this.runTest('audio_pcm', { tone_hz: 440, duration_ms: 1500 });
         });
@@ -159,6 +189,9 @@ export class DiagnosticWidget {
         this.ws.onmessage = (event) => {
             try {
                 const data = JSON.parse(event.data);
+                if (data.type === 'initial_status' || data.type === 'boot_report_ready' || data.type === 'boot_report_dismissed') {
+                    this.bootDiag?.handleEvent(data);
+                }
                 if (data.type === 'test_started') {
                     this.log(`▶ Started: ${data.test_type}`);
                 } else if (data.type === 'test_completed') {

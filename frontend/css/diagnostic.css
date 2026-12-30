@@ -117,3 +117,197 @@
     height: 100px;
     overflow-y: auto;
 }
+
+/* Boot & Crash Diagnostic Drawer Card & Startup Modal */
+.boot-diag-drawer-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.boot-diag-drawer-summary {
+    color: #c9d1d9;
+    font-size: 12px;
+    line-height: 1.4;
+    margin-bottom: 10px;
+}
+
+.boot-diag-drawer-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.boot-diag-scrim {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 15, 0.78);
+    backdrop-filter: blur(8px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 400;
+}
+
+.boot-diag-scrim.hidden,
+.boot-diag-scrim .hidden {
+    display: none;
+}
+
+.boot-diag-card {
+    width: min(560px, 100%);
+    max-height: 88vh;
+    overflow-y: auto;
+    background: #161b22;
+    border: 1px solid #30363d;
+    border-radius: 14px;
+    padding: 18px;
+    color: #e6edf3;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.75);
+}
+
+.boot-diag-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 10px;
+}
+
+.boot-diag-title-group {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    min-width: 0;
+}
+
+.boot-diag-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    color: #f0f6fc;
+    line-height: 1.3;
+}
+
+.boot-diag-badge {
+    display: inline-block;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: #0d1117;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+
+.boot-diag-badge.sev-critical {
+    background-color: #f85149;
+    color: #ffffff;
+}
+
+.boot-diag-badge.sev-warning {
+    background-color: #d29922;
+    color: #0d1117;
+}
+
+.boot-diag-badge.sev-ok {
+    background-color: #3fb950;
+    color: #0d1117;
+}
+
+.boot-diag-badge.sev-info {
+    background-color: #8b949e;
+    color: #0d1117;
+}
+
+.boot-diag-close {
+    width: 46px;
+    height: 46px;
+    min-width: 46px;
+    min-height: 46px;
+    border-radius: 10px;
+    border: 1px solid #30363d;
+    background: #21262d;
+    color: #e6edf3;
+    font-size: 24px;
+    line-height: 1;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.boot-diag-close:hover {
+    background: #30363d;
+    border-color: #f85149;
+    color: #f85149;
+}
+
+.boot-diag-summary {
+    margin: 0 0 10px 0;
+    font-size: 13px;
+    color: #c9d1d9;
+    line-height: 1.45;
+}
+
+.boot-diag-findings {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 12px;
+    font-size: 12px;
+    color: #e6edf3;
+    line-height: 1.4;
+}
+
+.boot-diag-details {
+    background-color: #0d1117;
+    color: #c9d1d9;
+    font-family: Consolas, Monaco, monospace;
+    font-size: 11px;
+    line-height: 1.4;
+    border: 1px solid #30363d;
+    border-radius: 8px;
+    padding: 10px;
+    margin: 0 0 12px 0;
+    max-height: 220px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.boot-diag-actions {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.boot-diag-footer {
+    margin-top: 12px;
+}
+
+.boot-diag-timer-label {
+    font-size: 11px;
+    color: #8b949e;
+    margin-bottom: 6px;
+}
+
+.boot-diag-progress {
+    width: 100%;
+    height: 4px;
+    background: #0d1117;
+    border-radius: 999px;
+    overflow: hidden;
+}
+
+.boot-diag-progress-bar {
+    height: 100%;
+    width: 100%;
+    background: #58a6ff;
+    transition: width 0.25s linear;
+}

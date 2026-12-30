@@ -241,6 +241,32 @@
             </div>
         </div>
 
+        <!-- Boot & Crash Diagnostic Modal -->
+        <div id="boot-diag-modal" class="boot-diag-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="boot-diag-title">
+            <div id="boot-diag-card" class="boot-diag-card">
+                <div class="boot-diag-header">
+                    <div class="boot-diag-title-group">
+                        <span id="boot-diag-badge" class="boot-diag-badge sev-info">HEALTHY</span>
+                        <h2 id="boot-diag-title" class="boot-diag-title">Boot Health Check</h2>
+                    </div>
+                    <button id="boot-diag-btn-close" class="boot-diag-close" type="button" title="Dismiss" aria-label="Dismiss">&times;</button>
+                </div>
+                <p id="boot-diag-summary" class="boot-diag-summary"></p>
+                <div id="boot-diag-findings" class="boot-diag-findings"></div>
+                <pre id="boot-diag-details" class="boot-diag-details hidden"></pre>
+                <div class="boot-diag-actions">
+                    <button id="boot-diag-btn-details" class="diag-btn" type="button">View Details</button>
+                    <button id="boot-diag-btn-export" class="diag-btn diag-btn-action" type="button">Export ZIP</button>
+                </div>
+                <div class="boot-diag-footer">
+                    <div id="boot-diag-timer-label" class="boot-diag-timer-label"></div>
+                    <div class="boot-diag-progress">
+                        <div id="boot-diag-timer-bar" class="boot-diag-progress-bar"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
     </div>
 
     <script type="module">

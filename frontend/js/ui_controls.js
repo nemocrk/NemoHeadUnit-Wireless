@@ -5,6 +5,7 @@
 import { SettingsWidgets } from './settings_widgets.js';
 import { BluetoothWidget } from './bluetooth_widget.js';
 import { DiagnosticWidget } from './diagnostic.js';
+import { BootDiagnosticController } from './boot_diagnostic.js';
 
 export class UIControls {
     constructor() {
@@ -51,7 +52,9 @@ export class UIControls {
         this.disconnectedScreen = document.getElementById('disconnected-screen');
         this.logConsole = document.getElementById('log-console');
         this.bluetoothWidget = null;
-        this.diagnosticWidget = new DiagnosticWidget('diagnostics-drawer-content');
+        this.bootDiag = new BootDiagnosticController();
+        this.diagnosticWidget = new DiagnosticWidget('diagnostics-drawer-content', this.bootDiag);
+        this.bootDiag.init();
         this.isVideoFocused = true;
         this.isPlaying = false;
 
