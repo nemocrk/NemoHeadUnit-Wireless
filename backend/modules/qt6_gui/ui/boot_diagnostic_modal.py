@@ -153,6 +153,10 @@ class BootDiagnosticModalWidget(QFrame):
     def mousePressEvent(self, event):
         if self.card.geometry().contains(event.pos()):
             self.pause_countdown()
+        else:
+            self._on_close_clicked()
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def pause_countdown(self):

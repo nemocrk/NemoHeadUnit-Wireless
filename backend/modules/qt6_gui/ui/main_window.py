@@ -321,10 +321,10 @@ class MainWindow(QMainWindow):
         # Position Command Bar (full-width docked bottom bar)
         self.command_bar.setGeometry(0, h - cmd_h, w, cmd_h)
 
-        # Position Arc Radial FAB menu (anchored above the bottom right menu button)
+        # Position Arc Radial FAB menu (strictly above bottom command bar so it never blocks btn_menu)
         arc_w = 280
         arc_h = 280
-        self.arc_menu.setGeometry(w - arc_w - 6, h - cmd_h - arc_h + 36, arc_w, arc_h)
+        self.arc_menu.setGeometry(w - arc_w - 6, h - cmd_h - arc_h, arc_w, arc_h)
 
         # Position Volume Popover (above command bar)
         vol_w = 260
@@ -344,9 +344,9 @@ class MainWindow(QMainWindow):
         for drawer in (self.phone_drawer, self.bluetooth_drawer, self.settings_drawer, self.logs_drawer, self.diagnostics_drawer):
             drawer.setGeometry(drawer_x, drawer_y, drawer_w, drawer_h)
 
-        # Full-window overlay for startup boot diagnostic modal
+        # Overlay for startup boot diagnostic modal (strictly above bottom command bar)
         if hasattr(self, "boot_diag_modal") and self.boot_diag_modal:
-            self.boot_diag_modal.setGeometry(0, 0, w, h)
+            self.boot_diag_modal.setGeometry(0, 0, w, draw_h)
 
     def _relayout_dashboard(self, w: int, h: int):
         """Cockpit 2x2 Grid Layout for Connected/Clock Screen ensuring all widgets are displayed."""

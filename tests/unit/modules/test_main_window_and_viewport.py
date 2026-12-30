@@ -20,29 +20,55 @@ from backend.modules.qt6_gui.ui.video_viewport import VideoViewportWidget, Frame
 pytestmark = [pytest.mark.unit, pytest.mark.qt]
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def app():
     return QApplication.instance() or QApplication(sys.argv)
 
 
-@pytest.fixture
-def main_win(app):
-    win = MainWindow()
-    # Prevent background network thread leaks in tests
-    win.volume_popover.start_media_stream = MagicMock()
-    win.bluetooth_drawer.start_stream = MagicMock()
-    win.logs_drawer.start_stream = MagicMock()
-    win.diagnostics_drawer.start_stream = MagicMock()
-    win.settings_drawer.fetch_config = MagicMock()
+@pytest.fixture(scope="module")
+def main_win_shared(app):
+    # Reuse one MainWindow under offscreen Qt6 to avoid QQuickWidget recreate segfaults
+    with patch("backend.modules.qt6_gui.ui.drawers.settings_drawer.ConfigFetchThread.start"):
+        win = MainWindow()
+        win.volume_popover.start_media_stream = MagicMock()
+        win.bluetooth_drawer.start_stream = MagicMock()
+        win.logs_drawer.start_stream = MagicMock()
+        win.diagnostics_drawer.start_stream = MagicMock()
+        win.settings_drawer.fetch_config = MagicMock()
 
+        win.resize(1024, 600)
+        win.show()
+        app.processEvents()
+        yield win
+        try:
+            win.close()
+            app.processEvents()
+        except Exception:
+            pass
+
+
+@pytest.fixture
+def main_win(main_win_shared, app):
+    win = main_win_shared
+    for drawer in (
+        win.phone_drawer,
+        win.bluetooth_drawer,
+        win.settings_drawer,
+        win.logs_drawer,
+        win.diagnostics_drawer,
+    ):
+        drawer.hide()
+    win.volume_popover.hide()
+    win.arc_menu.collapse()
+    win.boot_diag_modal.hide()
+    win._is_connected = False
+    win.isVideoFocused = True
+    win.disconnected_screen.show()
+    win.video_viewport.hide()
     win.resize(1024, 600)
-    win.show()
+    win.set_fullscreen(False)
     app.processEvents()
-    yield win
-    try:
-        win.close()
-    except Exception:
-        pass
+    return win
 
 
 def test_main_window_toggle_drawers(main_win):

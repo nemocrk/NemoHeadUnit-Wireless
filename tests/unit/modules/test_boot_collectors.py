@@ -253,7 +253,7 @@ def test_collect_linux_local_caps_and_analyzer_compatibility(tmp_path):
     journal_dir.mkdir()
 
     def map_path(p: Path) -> Path:
-        s = str(p)
+        s = p.as_posix()
         mapping = {
             "/proc/sys/kernel/random/boot_id": boot_id_file,
             "/var/log/journal": journal_dir,
@@ -389,7 +389,7 @@ def test_linux_bounded_pstore_and_syslog_fallback_caps(tmp_path):
     orig_path = collectors.Path
 
     def fake_path(arg):
-        s = str(arg)
+        s = orig_path(arg).as_posix()
         mapping = {
             "/proc/sys/kernel/random/boot_id": boot_id_file,
             "/var/log/journal": missing,
@@ -445,7 +445,7 @@ def test_linux_wtmp_rc_gate_fallback_continue_oserror_and_boots_cap(tmp_path):
     orig_open = open
 
     def fake_path(arg):
-        s = str(arg)
+        s = orig_path(arg).as_posix()
         mapping = {
             "/proc/sys/kernel/random/boot_id": boot_id_file,
             "/var/log/journal": missing,
@@ -461,8 +461,8 @@ def test_linux_wtmp_rc_gate_fallback_continue_oserror_and_boots_cap(tmp_path):
         return mapping.get(s, orig_path(arg))
 
     def fake_open(path, *args, **kwargs):
-        p_str = str(path)
-        if p_str == str(kern_log):
+        p_str = str(path).replace("\\", "/")
+        if path == kern_log or p_str == kern_log.as_posix():
             raise PermissionError("denied")
         if p_str.endswith("/vanish"):
             raise OSError("vanished")

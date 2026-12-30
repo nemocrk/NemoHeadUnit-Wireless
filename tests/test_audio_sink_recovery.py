@@ -1,6 +1,7 @@
 """Tests for audio sink error recovery and device fallback on disconnect."""
 
 import pytest
+pytest.importorskip("PyQt6.QtMultimedia")
 from unittest.mock import MagicMock, patch
 from PyQt6.QtMultimedia import QAudio
 from backend.modules.qt6_gui.media.audio_handler import DynamicChannelAudioSink

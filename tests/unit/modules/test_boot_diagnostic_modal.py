@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+pytest.importorskip("PyQt6")
 from PyQt6.QtCore import QEvent, QPointF, Qt
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import QApplication
@@ -186,11 +187,29 @@ def test_main_window_boot_diag_modal_layering_resize_and_reopen(app):
         win.show()
         app.processEvents()
 
-        # Full-window geometry matching resizeEvent
+        # Overlay geometry strictly above the bottom command bar (64 px)
         assert win.boot_diag_modal.geometry().x() == 0
         assert win.boot_diag_modal.geometry().y() == 0
         assert win.boot_diag_modal.geometry().width() == win.width()
-        assert win.boot_diag_modal.geometry().height() == win.height()
+        assert win.boot_diag_modal.geometry().height() == win.command_bar.y()
+        assert win.arc_menu.geometry().bottom() < win.command_bar.y()
+
+        # Tapping scrim outside card dismisses modal
+        win.show_boot_diagnostic(_sample_payload(), auto_dismiss=True)
+        scrim_pt = QPointF(4.0, 4.0)
+        scrim_ev = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            scrim_pt,
+            scrim_pt,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        dismissed_ids = []
+        win.boot_diag_modal.dismiss_requested.connect(dismissed_ids.append)
+        win.boot_diag_modal.mousePressEvent(scrim_ev)
+        assert win.boot_diag_modal.isHidden()
+        assert dismissed_ids == ["inc-abc"]
 
         # Open a drawer first, then show boot diagnostic — modal must sit on top in stacking order
         win._toggle_drawer(win.diagnostics_drawer)
