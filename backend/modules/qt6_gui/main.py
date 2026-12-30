@@ -448,6 +448,8 @@ class Qt6GuiModule(BaseBackendModule):
                 try:
                     signal.signal(signal.SIGINT, _saved_sig_handler)
                     signal.signal(signal.SIGTERM, _saved_sig_handler)
+                    if hasattr(signal, "SIGHUP"):
+                        signal.signal(signal.SIGHUP, _saved_sig_handler)
                 except (ValueError, AttributeError):
                     pass
             self.log.info("⏱ [Boot Trace 1.6] QApplication instance created successfully.")

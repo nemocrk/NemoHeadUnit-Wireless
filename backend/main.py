@@ -383,6 +383,8 @@ def run(argv: list[str] | None = None):
     try:
         signal.signal(signal.SIGINT, _signal_handler)
         signal.signal(signal.SIGTERM, _signal_handler)
+        if hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, _signal_handler)
         sys._nemo_signal_handler = _signal_handler
     except (ValueError, AttributeError):
         pass
