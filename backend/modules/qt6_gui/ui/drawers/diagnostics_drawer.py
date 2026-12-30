@@ -31,6 +31,9 @@ class DiagnosticsDrawerWidget(QWidget):
     """
 
     close_clicked = pyqtSignal()
+    view_boot_report_requested = pyqtSignal()
+    boot_rescan_requested = pyqtSignal()
+    boot_export_requested = pyqtSignal()
 
     def __init__(self, parent=None, host_port="127.0.0.1:8000"):
         super().__init__(parent)
@@ -67,6 +70,79 @@ class DiagnosticsDrawerWidget(QWidget):
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(14)
+
+        # --- SECTION 0: Last Boot / Shutdown Health ---
+        boot_group = QFrame(self)
+        boot_group.setObjectName("boot-health-card")
+        boot_group.setStyleSheet(
+            "QFrame#boot-health-card { background-color: rgba(22, 27, 34, 0.7); border: 1px solid #30363d; border-radius: 8px; padding: 10px; }"
+        )
+        boot_layout = QVBoxLayout(boot_group)
+        boot_layout.setSpacing(8)
+
+        boot_header = QHBoxLayout()
+        lbl_boot = QLabel("🩺 Last Boot / Shutdown Health", self)
+        lbl_boot.setStyleSheet("color: #58a6ff; font-weight: bold; font-size: 13px; border: none; padding: 0;")
+        boot_header.addWidget(lbl_boot, 1)
+
+        self.boot_status_badge = QLabel("SCANNING", self)
+        self.boot_status_badge.setStyleSheet(
+            "background-color: #8b949e; color: #0d1117; font-weight: 800; font-size: 10px; padding: 3px 8px; border-radius: 5px; border: none;"
+        )
+        boot_header.addWidget(self.boot_status_badge)
+        boot_layout.addLayout(boot_header)
+
+        self.boot_summary_label = QLabel("Checking last boot and shutdown logs...", self)
+        self.boot_summary_label.setWordWrap(True)
+        self.boot_summary_label.setStyleSheet("color: #c9d1d9; font-size: 11px; border: none; padding: 0;")
+        boot_layout.addWidget(self.boot_summary_label)
+
+        boot_btn_row = QHBoxLayout()
+        boot_btn_row.setSpacing(8)
+        _boot_btn_style = """
+            QPushButton {
+                background-color: #21262d;
+                color: #c9d1d9;
+                border: 1px solid #30363d;
+                border-radius: 6px;
+                padding: 6px 10px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #30363d;
+                color: #58a6ff;
+                border-color: #58a6ff;
+            }
+        """
+        self.btn_boot_view = QPushButton("View Report", self)
+        self.btn_boot_view.setStyleSheet(_boot_btn_style)
+        self.btn_boot_view.clicked.connect(self.view_boot_report_requested.emit)
+        boot_btn_row.addWidget(self.btn_boot_view)
+
+        self.btn_boot_rescan = QPushButton("Rescan", self)
+        self.btn_boot_rescan.setStyleSheet(_boot_btn_style)
+        self.btn_boot_rescan.clicked.connect(self.boot_rescan_requested.emit)
+        boot_btn_row.addWidget(self.btn_boot_rescan)
+
+        self.btn_boot_export = QPushButton("Export ZIP", self)
+        self.btn_boot_export.setStyleSheet("""
+            QPushButton {
+                background-color: #1f6feb;
+                color: #ffffff;
+                border: none;
+                border-radius: 6px;
+                padding: 6px 10px;
+                font-size: 11px;
+                font-weight: 700;
+            }
+            QPushButton:hover { background-color: #388bfd; }
+        """)
+        self.btn_boot_export.clicked.connect(self.boot_export_requested.emit)
+        boot_btn_row.addWidget(self.btn_boot_export)
+        boot_layout.addLayout(boot_btn_row)
+
+        layout.addWidget(boot_group)
 
         # --- SECTION 1: Audio Diagnostics ---
         audio_group = QFrame(self)
@@ -312,6 +388,43 @@ class DiagnosticsDrawerWidget(QWidget):
     def _apply_audio_sink(self):
         sink = self.sink_combo.currentData()
         self._run_test("audio_device_select", {"sink": sink})
+
+    def update_boot_health(self, payload: dict):
+        """Update the Last Boot / Shutdown Health card badge and summary."""
+        if not isinstance(payload, dict) or not payload.get("ready"):
+            self.boot_status_badge.setText("SCANNING")
+            self.boot_status_badge.setStyleSheet(
+                "background-color: #8b949e; color: #0d1117; font-weight: 800; font-size: 10px; padding: 3px 8px; border-radius: 5px; border: none;"
+            )
+            self.boot_summary_label.setText("Checking last boot and shutdown logs...")
+            return
+
+        report = payload.get("report") or {}
+        status = str(report.get("status") or "clean")
+        findings = report.get("findings") or []
+        has_critical = any(f.get("severity") == "critical" for f in findings)
+        has_warning = any(f.get("severity") == "warning" for f in findings)
+        unacked = bool(payload.get("should_alert") and not payload.get("dismissed"))
+
+        if status == "unclean_os" or has_critical:
+            bg, fg = "#f85149", "#ffffff"
+            label = "UNCLEAN OS" if status == "unclean_os" else "CRITICAL"
+        elif status == "unclean_app" or has_warning:
+            bg, fg = "#d29922", "#0d1117"
+            label = "UNCLEAN APP" if status == "unclean_app" else "WARNING"
+        elif status == "clean":
+            bg, fg = "#3fb950", "#0d1117"
+            label = "CLEAN"
+        else:
+            bg, fg = "#8b949e", "#0d1117"
+            label = status.upper()
+
+        badge_text = f"● {label}" if unacked else label
+        self.boot_status_badge.setText(badge_text)
+        self.boot_status_badge.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; font-weight: 800; font-size: 10px; padding: 3px 8px; border-radius: 5px; border: none;"
+        )
+        self.boot_summary_label.setText(str(report.get("summary") or "No summary available."))
 
     def _log(self, text: str):
         self.console.append(text)

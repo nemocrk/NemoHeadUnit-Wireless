@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QMainWind
 
 from .analog_clock import AnalogClockWidget
 from .arc_radial_menu import ArcRadialMenuWidget
+from .boot_diagnostic_modal import BootDiagnosticModalWidget
 from .command_bar import CommandBarWidget
 from .drawers.bluetooth_drawer import BluetoothDrawerWidget
 from .drawers.diagnostics_drawer import DiagnosticsDrawerWidget
@@ -124,6 +125,10 @@ class MainWindow(QMainWindow):
         for d in (self.phone_drawer, self.bluetooth_drawer, self.settings_drawer, self.logs_drawer, self.diagnostics_drawer):
             d.hide()
 
+        # 8. Startup Boot & Crash Diagnostic Overlay Modal (top-most layer)
+        self._last_boot_payload: dict | None = None
+        self.boot_diag_modal = BootDiagnosticModalWidget(self.central_widget)
+
         self._connect_signals()
 
         app = QApplication.instance()
@@ -154,6 +159,7 @@ class MainWindow(QMainWindow):
         self.settings_drawer.close_clicked.connect(self.settings_drawer.hide)
         self.logs_drawer.close_clicked.connect(self.logs_drawer.hide)
         self.diagnostics_drawer.close_clicked.connect(self.diagnostics_drawer.hide)
+        self.diagnostics_drawer.view_boot_report_requested.connect(self._on_view_boot_report_requested)
 
         # Phone signals
         self.phone_drawer.call_action_triggered.connect(self.phone_action_requested.emit)
@@ -167,6 +173,24 @@ class MainWindow(QMainWindow):
 
         # Clock Home Screen signals
         self.clock_widget.connect_phone_clicked.connect(lambda: self._toggle_drawer(self.bluetooth_drawer))
+
+    def _on_view_boot_report_requested(self):
+        if self._last_boot_payload and self._last_boot_payload.get("ready"):
+            self.boot_diag_modal.show_report(self._last_boot_payload, auto_dismiss=False)
+
+    def show_boot_diagnostic(self, payload: dict, auto_dismiss: bool = True):
+        """Store latest boot diagnostic payload, update drawer card, and optionally show overlay modal."""
+        self._last_boot_payload = dict(payload) if isinstance(payload, dict) else None
+        if hasattr(self, "diagnostics_drawer") and self.diagnostics_drawer:
+            self.diagnostics_drawer.update_boot_health(self._last_boot_payload or {})
+        if not self._last_boot_payload:
+            return
+        should_show = (not auto_dismiss) or (
+            bool(self._last_boot_payload.get("should_alert"))
+            and not bool(self._last_boot_payload.get("dismissed"))
+        )
+        if should_show and hasattr(self, "boot_diag_modal") and self.boot_diag_modal:
+            self.boot_diag_modal.show_report(self._last_boot_payload, auto_dismiss=auto_dismiss)
 
     def _on_wifi_restart(self):
         """Trigger WiFi hotspot restart via connectivity_manager."""
@@ -196,6 +220,9 @@ class MainWindow(QMainWindow):
             self.volume_popover.raise_()
             self.toast_widget.raise_()
             self.toast_widget.show_toast("Switched to Clock / Home (Video Suspended)", "info")
+
+        if hasattr(self, "boot_diag_modal") and self.boot_diag_modal.isVisible():
+            self.boot_diag_modal.raise_()
 
         self.focus_toggle_requested.emit(target_mode)
 
@@ -258,6 +285,8 @@ class MainWindow(QMainWindow):
                     drawer.hide()
             else:
                 drawer.hide()
+        if hasattr(self, "boot_diag_modal") and self.boot_diag_modal.isVisible():
+            self.boot_diag_modal.raise_()
 
     def set_fullscreen(self, enabled: bool):
         if enabled:
@@ -314,6 +343,10 @@ class MainWindow(QMainWindow):
         drawer_h = max(100, draw_h - (margin * 2))
         for drawer in (self.phone_drawer, self.bluetooth_drawer, self.settings_drawer, self.logs_drawer, self.diagnostics_drawer):
             drawer.setGeometry(drawer_x, drawer_y, drawer_w, drawer_h)
+
+        # Full-window overlay for startup boot diagnostic modal
+        if hasattr(self, "boot_diag_modal") and self.boot_diag_modal:
+            self.boot_diag_modal.setGeometry(0, 0, w, h)
 
     def _relayout_dashboard(self, w: int, h: int):
         """Cockpit 2x2 Grid Layout for Connected/Clock Screen ensuring all widgets are displayed."""
@@ -389,8 +422,13 @@ class MainWindow(QMainWindow):
             self.command_bar.raise_()
             self.arc_menu.raise_()
             self.disconnected_screen.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            if hasattr(self, "boot_diag_modal") and self.boot_diag_modal.isVisible():
+                self.boot_diag_modal.raise_()
 
     def closeEvent(self, event):
+        app = QApplication.instance()
+        if app:
+            app.removeEventFilter(self)
         if hasattr(self, "video_viewport") and hasattr(self.video_viewport, "cleanupGL"):
             try:
                 self.video_viewport.cleanupGL()

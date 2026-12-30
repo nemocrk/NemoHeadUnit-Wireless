@@ -26,10 +26,12 @@ try:
     from shared.base_module import BaseBackendModule, run_module
     from shared.config_schema import field_bool, field_enum, field_string
     from shared.media_shm import BidirectionalMediaSHM
+    from shared.paths import get_user_config_dir
 except ImportError:
     from backend.shared.base_module import BaseBackendModule, run_module
     from backend.shared.config_schema import field_bool, field_enum, field_string
     from backend.shared.media_shm import BidirectionalMediaSHM
+    from backend.shared.paths import get_user_config_dir
 
 
 import os
@@ -43,9 +45,12 @@ except ImportError:
 setup_windows_dll_directories()
 
 import json
+import re
 import shutil
 import subprocess
+import tempfile
 import threading
+import urllib.error
 import urllib.request
 
 
@@ -220,6 +225,8 @@ class GuiEventBridge(QObject):
     audio_stream_status = pyqtSignal(dict)
     bt_device_connected = pyqtSignal(dict)
     bt_device_disconnected = pyqtSignal(dict)
+    boot_report_ready = pyqtSignal(dict)
+    boot_report_dismissed = pyqtSignal(dict)
 
     def __init__(self, module: "Qt6GuiModule", parent=None):
         super().__init__(parent)
@@ -311,6 +318,14 @@ class GuiEventBridge(QObject):
     @pyqtSlot(dict)
     def on_bt_device_disconnected(self, data: dict):
         self._module._on_bt_device_disconnected(data)
+
+    @pyqtSlot(dict)
+    def on_boot_report_ready(self, data: dict):
+        self._module._on_boot_report_ready(data)
+
+    @pyqtSlot(dict)
+    def on_boot_report_dismissed(self, data: dict):
+        self._module._on_boot_report_dismissed(data)
 
 
 class Qt6GuiModule(BaseBackendModule):
@@ -526,6 +541,14 @@ class Qt6GuiModule(BaseBackendModule):
         self.bridge.audio_stream_status.connect(self.bridge.on_audio_stream_status, Qt.ConnectionType.QueuedConnection)
         self.bridge.bt_device_connected.connect(self.bridge.on_bt_device_connected, Qt.ConnectionType.QueuedConnection)
         self.bridge.bt_device_disconnected.connect(self.bridge.on_bt_device_disconnected, Qt.ConnectionType.QueuedConnection)
+        self.bridge.boot_report_ready.connect(self.bridge.on_boot_report_ready, Qt.ConnectionType.QueuedConnection)
+        self.bridge.boot_report_dismissed.connect(self.bridge.on_boot_report_dismissed, Qt.ConnectionType.QueuedConnection)
+
+        # Boot diagnostic modal & drawer actions (off-thread HTTP)
+        self.main_window.boot_diag_modal.dismiss_requested.connect(self._on_boot_dismiss_requested)
+        self.main_window.boot_diag_modal.export_requested.connect(self._on_boot_export_requested)
+        self.main_window.diagnostics_drawer.boot_export_requested.connect(self._on_boot_export_requested)
+        self.main_window.diagnostics_drawer.boot_rescan_requested.connect(self._on_boot_rescan_requested)
 
         def _bridge_emit(sig, top_or_pay, pay=None):
             try:
@@ -560,6 +583,8 @@ class Qt6GuiModule(BaseBackendModule):
         self.subscribe("media.browser.tree_updated", lambda top, pay=None: _bridge_emit(self.bridge.media_tree_updated, top, pay))
         self.subscribe("media.audio.sink_changed", lambda top, pay=None: _bridge_emit(self.bridge.audio_sink_changed, top, pay))
         self.subscribe("diagnostic.audio.in_process_test", lambda top, pay=None: _bridge_emit(self.bridge.diagnostic_audio_test, top, pay))
+        self.subscribe("diagnostic.boot_report_ready", lambda top, pay=None: _bridge_emit(self.bridge.boot_report_ready, top, pay))
+        self.subscribe("diagnostic.boot_report_dismissed", lambda top, pay=None: _bridge_emit(self.bridge.boot_report_dismissed, top, pay))
 
         # Request video focus from channel_manager / media_server on setup
         self.log.info("⏱ [Boot Trace 6b/7] Publishing media.video.request_focus...")
@@ -606,6 +631,11 @@ class Qt6GuiModule(BaseBackendModule):
 
         loop = getattr(self, "loop", None) or getattr(self, "_loop", None) or asyncio.get_event_loop()
         asyncio.run_coroutine_threadsafe(self._hydrate_initial_bt_state(), loop)
+        threading.Thread(
+            target=self._fetch_initial_boot_report_worker,
+            name="qt6-boot-diag-fetch",
+            daemon=True,
+        ).start()
 
         self.log.info(f"⏱ [Boot Trace 7/7] Total setup() completed cleanly in {(time.time()-t0)*1000:.1f}ms")
 
@@ -1009,6 +1039,135 @@ class Qt6GuiModule(BaseBackendModule):
                 device_name="",
                 is_connected=False,
             )
+
+    def _on_boot_report_ready(self, data: dict) -> None:
+        if isinstance(data, dict) and data.get("ready") and self.main_window:
+            self.main_window.show_boot_diagnostic(data, auto_dismiss=True)
+
+    def _on_boot_report_dismissed(self, data: dict) -> None:
+        inc_id = str(data.get("incident_id") or "") if isinstance(data, dict) else ""
+        if self.main_window:
+            self.main_window.boot_diag_modal.hide_for_incident(inc_id)
+            last = getattr(self.main_window, "_last_boot_payload", None)
+            if isinstance(last, dict):
+                last_inc = str(last.get("incident_id") or "")
+                if not inc_id or inc_id == last_inc:
+                    last["dismissed"] = True
+                    self.main_window.diagnostics_drawer.update_boot_health(last)
+
+    def _fetch_initial_boot_report_worker(self) -> None:
+        try:
+            req = urllib.request.Request(
+                "http://127.0.0.1:8000/api/diagnostic/boot/report",
+                headers={"Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            if isinstance(payload, dict) and payload.get("ready") and self.bridge:
+                self.bridge.boot_report_ready.emit(payload)
+        except Exception as exc:
+            self.log.debug(f"Initial boot diagnostic report fetch notice: {exc}")
+
+    def _on_boot_dismiss_requested(self, incident_id: str) -> threading.Thread:
+        def _worker():
+            try:
+                req = urllib.request.Request(
+                    "http://127.0.0.1:8000/api/diagnostic/boot/dismiss",
+                    data=json.dumps({"incident_id": incident_id}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    resp.read()
+            except Exception as exc:
+                self.log.warning(f"Failed to dismiss boot incident '{incident_id}': {exc}")
+
+        t = threading.Thread(target=_worker, name="qt6-boot-diag-dismiss", daemon=True)
+        t.start()
+        return t
+
+    def _on_boot_rescan_requested(self) -> threading.Thread:
+        def _worker():
+            try:
+                req = urllib.request.Request(
+                    "http://127.0.0.1:8000/api/diagnostic/boot/rescan",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    resp.read()
+                if self.main_window:
+                    self.main_window.toast_widget.show_toast("Boot diagnostic rescan started", "info")
+            except urllib.error.HTTPError as exc:
+                if exc.code == 409 and self.main_window:
+                    self.main_window.toast_widget.show_toast("Boot diagnostic scan already running", "warning")
+                elif self.main_window:
+                    self.main_window.toast_widget.show_toast(f"Rescan failed (HTTP {exc.code})", "error")
+            except Exception as exc:
+                self.log.warning(f"Failed to trigger boot diagnostic rescan: {exc}")
+                if self.main_window:
+                    self.main_window.toast_widget.show_toast(f"Rescan failed: {exc}", "error")
+
+        t = threading.Thread(target=_worker, name="qt6-boot-diag-rescan", daemon=True)
+        t.start()
+        return t
+
+    def _on_boot_export_requested(self) -> threading.Thread:
+        t = threading.Thread(target=self._save_boot_export_zip_worker, name="qt6-boot-diag-export", daemon=True)
+        t.start()
+        return t
+
+    def _save_boot_export_zip_worker(self) -> Optional[Path]:
+        try:
+            req = urllib.request.Request(
+                "http://127.0.0.1:8000/api/diagnostic/boot/export.zip",
+                headers={"Accept": "application/zip"},
+            )
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                zip_bytes = resp.read()
+                disposition = str(resp.headers.get("Content-Disposition") or "")
+
+            filename = "nemo-boot-diagnostic.zip"
+            match = re.search(r'filename="?([^";\r\n]+)"?', disposition)
+            if match:
+                candidate_name = Path(match.group(1).strip().replace("\\", "/")).name
+                if candidate_name and candidate_name not in (".", ".."):
+                    filename = candidate_name
+
+            candidates = [
+                Path.home() / "Downloads",
+                get_user_config_dir() / "exports",
+                Path(tempfile.gettempdir()),
+            ]
+            saved_path: Optional[Path] = None
+            last_err: Optional[Exception] = None
+            for dest_dir in candidates:
+                try:
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    target = dest_dir / filename
+                    target.write_bytes(zip_bytes)
+                    saved_path = target
+                    break
+                except OSError as exc:
+                    last_err = exc
+                    continue
+
+            if saved_path is None:
+                raise OSError(f"No writable export directory available: {last_err}")
+
+            if self.main_window:
+                self.main_window.toast_widget.show_toast(
+                    f"Saved diagnostic ZIP: {saved_path}",
+                    "success",
+                    duration_ms=5000,
+                )
+            return saved_path
+        except Exception as exc:
+            self.log.warning(f"Failed to export boot diagnostic ZIP: {exc}")
+            if self.main_window:
+                self.main_window.toast_widget.show_toast(f"Export failed: {exc}", "error")
+            return None
 
     async def _hydrate_initial_bt_state(self) -> None:
         """Query connectivity_manager to populate connected Bluetooth device on startup."""
