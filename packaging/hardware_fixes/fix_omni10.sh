@@ -16,6 +16,7 @@
 # Fix 13: Physical volume buttons (hp_omni_button_fix kernel driver & PMIC crash guard)
 # Fix 14: Broadcom Bluetooth SCO Audio Routing to HCI UART (HFP voice call fix)
 # Fix 15: Low-latency audio tuning (PipeWire/WirePlumber ALSA rules & RT priority)
+# Fix 16: Battery & AC telemetry (hp_omni_battery EC I2C DKMS driver)
 #
 # Deve essere eseguito come root.
 # Idempotente: controlla prima di modificare.
@@ -44,6 +45,7 @@ DRACUT_CHANGED=0
 BUTTONS_CHANGED=0
 BCM_SCO_CHANGED=0
 AUDIO_TUNING_CHANGED=0
+BATTERY_CHANGED=0
 
 # ---------------------------------------------------------------------------
 # Fix 1: Audio loop
@@ -958,6 +960,7 @@ fi
 # ---------------------------------------------------------------------------
 echo -n "  [hw-fix] Low-latency PipeWire/WirePlumber tuning & RT priority... "
 AUDIO_TUNING_CHANGED=0
+BATTERY_CHANGED=0
 
 # 1. Real-Time Scheduling Priority for @audio group
 mkdir -p /etc/security/limits.d
@@ -1043,6 +1046,68 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Fix 16: Battery & AC Telemetry (hp_omni_battery EC I2C DKMS driver)
+# ---------------------------------------------------------------------------
+echo -n "  [hw-fix] Battery & AC telemetry (hp_omni_battery DKMS)... "
+
+BAT_SRC_DIR="/usr/src/hp-omni-battery-1.0"
+BAT_REPO_DIR=""
+if [ -f "$SCRIPT_DIR/../../third_party/hp-omni-battery/hp_omni_battery.c" ]; then
+    BAT_REPO_DIR="$SCRIPT_DIR/../../third_party/hp-omni-battery"
+elif [ -f "$SCRIPT_DIR/third_party/hp-omni-battery/hp_omni_battery.c" ]; then
+    BAT_REPO_DIR="$SCRIPT_DIR/third_party/hp-omni-battery"
+fi
+
+if [ -n "$BAT_REPO_DIR" ]; then
+    mkdir -p "$BAT_SRC_DIR"
+    for f in "hp_omni_battery.c" "Makefile" "dkms.conf"; do
+        if ! cmp -s "$BAT_REPO_DIR/$f" "$BAT_SRC_DIR/$f" 2>/dev/null; then
+            cp "$BAT_REPO_DIR/$f" "$BAT_SRC_DIR/$f"
+            BATTERY_CHANGED=1
+        fi
+    done
+
+    CUR_KVER="$(uname -r)"
+    BAT_DKMS_KO="/usr/lib/modules/${CUR_KVER}/updates/dkms/hp_omni_battery.ko.zst"
+    BAT_DKMS_KO_RAW="/usr/lib/modules/${CUR_KVER}/updates/hp_omni_battery.ko"
+    if [ ! -f "$BAT_DKMS_KO" ] && [ ! -f "$BAT_DKMS_KO_RAW" ] || [ $BATTERY_CHANGED -eq 1 ]; then
+        if command -v dkms &>/dev/null; then
+            dkms add -m hp-omni-battery -v 1.0 >/dev/null 2>&1 || true
+            dkms build --force -m hp-omni-battery -v 1.0 >/dev/null 2>&1 || true
+            dkms install --force -m hp-omni-battery -v 1.0 >/dev/null 2>&1 || true
+        elif [ -d "/lib/modules/${CUR_KVER}/build" ]; then
+            make -C "/lib/modules/${CUR_KVER}/build" M="${BAT_SRC_DIR}" modules >/dev/null 2>&1 || true
+            if [ -f "${BAT_SRC_DIR}/hp_omni_battery.ko" ]; then
+                mkdir -p "/lib/modules/${CUR_KVER}/updates/"
+                cp "${BAT_SRC_DIR}/hp_omni_battery.ko" "/lib/modules/${CUR_KVER}/updates/"
+                depmod -a "$CUR_KVER" >/dev/null 2>&1 || true
+            fi
+        fi
+        BATTERY_CHANGED=1
+    fi
+
+    # Ensure autoload on boot
+    mkdir -p /etc/modules-load.d
+    if [ ! -f /etc/modules-load.d/hp-omni-battery.conf ] || ! grep -qx "hp_omni_battery" /etc/modules-load.d/hp-omni-battery.conf; then
+        echo "hp_omni_battery" > /etc/modules-load.d/hp-omni-battery.conf
+        BATTERY_CHANGED=1
+    fi
+
+    if [ $BATTERY_CHANGED -eq 1 ] || ! lsmod | grep -q "^hp_omni_battery "; then
+        modprobe -r hp_omni_battery >/dev/null 2>&1 || true
+        modprobe hp_omni_battery >/dev/null 2>&1 || true
+    fi
+
+    if [ $BATTERY_CHANGED -eq 1 ]; then
+        echo -e "${GREEN}applicato (modulo hp_omni_battery installato via DKMS).${NC}"
+    else
+        echo -e "${GREEN}già configurato.${NC}"
+    fi
+else
+    echo -e "${YELLOW}WARNING: third_party/hp-omni-battery non trovato — fix saltato.${NC}"
+fi
+
+# ---------------------------------------------------------------------------
 # Riepilogo
 # ---------------------------------------------------------------------------
 echo ""
@@ -1058,8 +1123,9 @@ echo "    - PipeWire & WirePlumber abilitati all'avvio con user lingering attivo
 echo "    - Pulsanti volume fisico abilitati (modulo kernel soc_button_array DKMS & PMIC crash guard)."
 echo "    - Broadcom SCO audio routing verso HCI UART abilitato (bcm-sco-routing.service & udev)."
 echo "    - Tuning audio low-latency (RT priority + WirePlumber rules per rt5640 e USB DAC)."
+echo "    - Telemetria batteria/AC abilitata (modulo kernel hp_omni_battery DKMS -> BAT0/AC0)."
 
-if [ $AUDIO_CHANGED -eq 1 ] || [ $GRUB_CHANGED -eq 1 ] || [ $SERVICES_CHANGED -eq 1 ] || [ $PKG_CHANGED -eq 1 ] || [ $DRACUT_CHANGED -eq 1 ] || [ $MKINIT_CHANGED -eq 1 ] || [ $GPU_CHANGED -eq 1 ] || [ $BT_MAC_CHANGED -eq 1 ] || [ $FW_CHANGED -eq 1 ] || [ $QUIRKS_CHANGED -eq 1 ] || [ $AUDIO_AUTOSTART_CHANGED -eq 1 ] || [ $BUTTONS_CHANGED -eq 1 ] || [ $BCM_SCO_CHANGED -eq 1 ] || [ $AUDIO_TUNING_CHANGED -eq 1 ]; then
+if [ $AUDIO_CHANGED -eq 1 ] || [ $GRUB_CHANGED -eq 1 ] || [ $SERVICES_CHANGED -eq 1 ] || [ $PKG_CHANGED -eq 1 ] || [ $DRACUT_CHANGED -eq 1 ] || [ $MKINIT_CHANGED -eq 1 ] || [ $GPU_CHANGED -eq 1 ] || [ $BT_MAC_CHANGED -eq 1 ] || [ $FW_CHANGED -eq 1 ] || [ $QUIRKS_CHANGED -eq 1 ] || [ $AUDIO_AUTOSTART_CHANGED -eq 1 ] || [ $BUTTONS_CHANGED -eq 1 ] || [ $BCM_SCO_CHANGED -eq 1 ] || [ $AUDIO_TUNING_CHANGED -eq 1 ] || [ $BATTERY_CHANGED -eq 1 ]; then
     echo -e "  ${GREEN}[hw-fix] HP Omni10: fix applicati. Riavvio necessario.${NC}"
 else
     echo -e "  ${GREEN}[hw-fix] HP Omni10: nessuna modifica necessaria.${NC}"

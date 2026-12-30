@@ -594,6 +594,13 @@ class Qt6GuiModule(BaseBackendModule):
         self._video_telemetry_timer.timeout.connect(self._check_video_telemetry)
         self._video_telemetry_timer.start()
 
+        # Setup periodic host battery & PSU telemetry timer (2000ms)
+        self._system_power_timer = QTimer(self.main_window)
+        self._system_power_timer.setInterval(2000)
+        self._system_power_timer.timeout.connect(self._update_system_power)
+        self._system_power_timer.start()
+        self._update_system_power()
+
         # Register status HTTP endpoint for remote diagnostics
         self.add_http_route("GET", "/status", self.handle_get_status)
 
@@ -1228,6 +1235,13 @@ class Qt6GuiModule(BaseBackendModule):
                 self.shm_engine.check_telemetry()
             except Exception as exc:
                 self.log.debug(f"Qt6 GUI video telemetry check error: {exc}")
+
+    def _update_system_power(self):
+        if self.main_window and hasattr(self.main_window, "command_bar") and self.main_window.command_bar:
+            try:
+                self.main_window.command_bar.update_system_power()
+            except Exception as exc:
+                self.log.debug(f"Qt6 GUI system power poll error: {exc}")
 
     def _on_mic_data_captured(self, pcm_chunk: bytes):
         if self.shm_engine:

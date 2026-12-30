@@ -5,11 +5,320 @@ Bottom command bar featuring Home, Status Dot, Play/Pause, Volume, Exit,
 Compact Phone Status Pill (Signal + Battery), and Menu Drawer buttons.
 """
 
+import ctypes
+from pathlib import Path
+import sys
 from typing import Optional
 from PyQt6.QtCore import QPoint, QSize, Qt, pyqtSignal
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QToolTip, QVBoxLayout, QWidget
 
 from .svg_utils import make_svg_icon
+
+
+def _read_sysfs_text(path: Path) -> Optional[str]:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _read_sysfs_int(path: Path) -> Optional[int]:
+    txt = _read_sysfs_text(path)
+    if txt is None:
+        return None
+    try:
+        return int(txt)
+    except ValueError:
+        return None
+
+
+def read_system_power(sysfs_root: Path = Path("/sys/class/power_supply")) -> dict:
+    """Read host battery and AC adapter telemetry using stdlib OS APIs."""
+    info: dict = {
+        "has_battery": False,
+        "capacity": None,
+        "status": "No Battery",
+        "ac_online": None,
+        "voltage_v": None,
+        "current_ma": None,
+        "power_w": None,
+        "temp_c": None,
+        "charge_now_mah": None,
+        "charge_full_mah": None,
+        "charge_design_mah": None,
+        "health_pct": None,
+        "cycle_count": None,
+        "model_name": "",
+        "time_left_sec": None,
+        "source": "None",
+    }
+
+    if sys.platform == "win32":
+        class _SYSTEM_POWER_STATUS(ctypes.Structure):
+            _fields_ = [
+                ("ACLineStatus", ctypes.c_ubyte),
+                ("BatteryFlag", ctypes.c_ubyte),
+                ("BatteryLifePercent", ctypes.c_ubyte),
+                ("SystemStatusFlag", ctypes.c_ubyte),
+                ("BatteryLifeTime", ctypes.c_ulong),
+                ("BatteryFullLifeTime", ctypes.c_ulong),
+            ]
+
+        sps = _SYSTEM_POWER_STATUS()
+        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+            info["source"] = "Win32"
+            if sps.ACLineStatus in (0, 1):
+                info["ac_online"] = sps.ACLineStatus == 1
+            if sps.BatteryFlag != 255 and not (sps.BatteryFlag & 128):
+                info["has_battery"] = True
+            if sps.BatteryLifePercent <= 100:
+                info["capacity"] = int(sps.BatteryLifePercent)
+            if sps.BatteryLifeTime != 0xFFFFFFFF:
+                info["time_left_sec"] = int(sps.BatteryLifeTime)
+            if info["has_battery"]:
+                if sps.BatteryFlag & 8:
+                    info["status"] = "Charging"
+                elif info["ac_online"] and info["capacity"] is not None and info["capacity"] >= 99:
+                    info["status"] = "Full"
+                elif info["ac_online"]:
+                    info["status"] = "Not charging"
+                else:
+                    info["status"] = "Discharging"
+        return info
+
+    if not sysfs_root.is_dir():
+        return info
+
+    mains: list[tuple[str, Optional[int]]] = []
+    batteries: list[Path] = []
+    for entry in sorted(sysfs_root.iterdir()):
+        if not entry.is_dir():
+            continue
+        dev_type = _read_sysfs_text(entry / "type")
+        if dev_type == "Mains":
+            mains.append((entry.name, _read_sysfs_int(entry / "online")))
+        elif dev_type == "Battery":
+            present = _read_sysfs_int(entry / "present")
+            if present is None or present == 1:
+                batteries.append(entry)
+
+    sources: list[str] = []
+    if mains:
+        # Prefer AC0 / non-ADP1 mains (HP Omni 10 ACPI ADP1 stays stuck online when AVBL=0)
+        mains.sort(key=lambda item: (item[0] == "ADP1", item[0]))
+        ac_name, ac_val = mains[0]
+        if ac_val in (0, 1):
+            info["ac_online"] = ac_val == 1
+        sources.append(ac_name)
+
+    if batteries:
+        bat = batteries[0]
+        sources.insert(0, bat.name)
+        info["has_battery"] = True
+        info["capacity"] = _read_sysfs_int(bat / "capacity")
+        info["status"] = _read_sysfs_text(bat / "status") or "Unknown"
+        info["model_name"] = _read_sysfs_text(bat / "model_name") or ""
+
+        volt_uv = _read_sysfs_int(bat / "voltage_now")
+        if volt_uv is not None:
+            info["voltage_v"] = volt_uv / 1_000_000.0
+
+        curr_ua = _read_sysfs_int(bat / "current_now")
+        if curr_ua is not None:
+            curr_ma = round(curr_ua / 1000.0)
+            if info["status"] == "Discharging" and curr_ma > 0:
+                curr_ma = -curr_ma
+            info["current_ma"] = curr_ma
+
+        power_uw = _read_sysfs_int(bat / "power_now")
+        if power_uw is not None:
+            info["power_w"] = abs(power_uw) / 1_000_000.0
+        elif info["voltage_v"] is not None and info["current_ma"] is not None:
+            info["power_w"] = abs(info["voltage_v"] * info["current_ma"] / 1000.0)
+
+        temp_dc = _read_sysfs_int(bat / "temp")
+        if temp_dc is not None:
+            info["temp_c"] = temp_dc / 10.0
+
+        c_now = _read_sysfs_int(bat / "charge_now")
+        c_full = _read_sysfs_int(bat / "charge_full")
+        c_des = _read_sysfs_int(bat / "charge_full_design")
+        if c_now is not None:
+            info["charge_now_mah"] = round(c_now / 1000.0)
+        if c_full is not None:
+            info["charge_full_mah"] = round(c_full / 1000.0)
+        if c_des is not None:
+            info["charge_design_mah"] = round(c_des / 1000.0)
+
+        if c_full and c_des:
+            info["health_pct"] = round(c_full * 100.0 / c_des)
+        else:
+            e_full = _read_sysfs_int(bat / "energy_full")
+            e_des = _read_sysfs_int(bat / "energy_full_design")
+            if e_full and e_des:
+                info["health_pct"] = round(e_full * 100.0 / e_des)
+
+        cycles = _read_sysfs_int(bat / "cycle_count")
+        if cycles is not None and cycles >= 0:
+            info["cycle_count"] = cycles
+
+    if sources:
+        info["source"] = " + ".join(sources)
+    return info
+
+
+class SystemBatteryPill(QFrame):
+    """
+    Compact host battery & PSU diagnostic pill in the command bar.
+    Tap/click toggles a live diagnostic tooltip above the pill.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("system-battery-pill")
+        self.setFixedHeight(42)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("""
+            QFrame#system-battery-pill {
+                background-color: rgba(255, 255, 255, 0.07);
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 21px;
+            }
+            QFrame#system-battery-pill:hover {
+                background-color: rgba(255, 255, 255, 0.15);
+                border-color: rgba(56, 189, 248, 0.4);
+            }
+        """)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 0, 10, 0)
+        layout.setSpacing(6)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.icon_power = QLabel(self)
+        self.icon_power.setPixmap(make_svg_icon("bolt", color="#8b949e", size=15).pixmap(15, 15))
+        layout.addWidget(self.icon_power)
+
+        self.lbl_status = QLabel("PSU --", self)
+        self.lbl_status.setStyleSheet("color: #8b949e; font-size: 11px; font-weight: 700; font-family: monospace;")
+        layout.addWidget(self.lbl_status)
+
+        self.setToolTip("Host Battery & PSU Diagnostics")
+        self._tooltip_visible = False
+
+    def mousePressEvent(self, event):
+        """Toggle diagnostic tooltip on touchscreen tap or click."""
+        tip_text = self.toolTip()
+        if not tip_text:
+            return
+        if self._tooltip_visible:
+            QToolTip.hideText()
+            self._tooltip_visible = False
+        else:
+            global_pos = self.mapToGlobal(QPoint(self.width() // 2, -10))
+            QToolTip.showText(global_pos, tip_text, self)
+            self._tooltip_visible = True
+        event.accept()
+
+    def update_status(self, info: dict):
+        has_bat = bool(info.get("has_battery"))
+        ac_online = info.get("ac_online")
+        cap = info.get("capacity")
+        status = info.get("status") or ("Unknown" if has_bat else "No Battery")
+        volt_v = info.get("voltage_v")
+        curr_ma = info.get("current_ma")
+        power_w = info.get("power_w")
+        temp_c = info.get("temp_c")
+
+        draining_on_ac = ac_online is True and (
+            status == "Discharging" or (curr_ma is not None and curr_ma < 0)
+        )
+        overtemp = temp_c is not None and temp_c > 45.0
+        low_bat = ac_online is not True and cap is not None and cap < 20
+
+        if draining_on_ac or overtemp or low_bat:
+            color = "#f85149"
+        elif ac_online is True:
+            color = "#3fb950"
+        elif has_bat or (temp_c is not None and temp_c > 40.0):
+            color = "#d29922"
+        else:
+            color = "#8b949e"
+
+        if draining_on_ac:
+            prefix = "PSU!"
+        elif ac_online is True:
+            prefix = "AC"
+        elif has_bat:
+            prefix = "BAT"
+        else:
+            prefix = "PWR"
+
+        parts = [prefix]
+        if has_bat and cap is not None:
+            parts.append(f"{cap}%")
+        elif not has_bat:
+            parts.append("OK" if ac_online else "N/A")
+        if volt_v is not None:
+            parts.append(f"{volt_v:.2f}V")
+
+        self.lbl_status.setText(" ".join(parts))
+        self.lbl_status.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 700; font-family: monospace;")
+        icon_name = "bolt" if ac_online else "battery"
+        self.icon_power.setPixmap(make_svg_icon(icon_name, color=color, size=15).pixmap(15, 15))
+
+        if draining_on_ac:
+            verdict = "WARNING: Draining while on AC (weak/failing PSU)"
+        elif overtemp:
+            verdict = f"WARNING: High battery temp ({temp_c:.1f}°C)"
+        elif ac_online is True:
+            verdict = "OK (AC connected, not draining)" if has_bat else "No Battery Detected (AC connected)"
+        elif has_bat:
+            verdict = "On Battery"
+        else:
+            verdict = "No Battery Detected"
+
+        lines = [
+            f"🔋 Host Power & PSU Diagnostics ({info.get('source', 'None')}):",
+            f"• Verdict: {verdict}",
+            f"• AC Adapter: {'Connected' if ac_online is True else ('Disconnected' if ac_online is False else 'Unknown')}",
+            f"• Battery Status: {status}" + (f" ({cap}%)" if cap is not None else ""),
+        ]
+        if volt_v is not None:
+            lines.append(f"• Battery Voltage: {volt_v:.3f} V")
+        if curr_ma is not None:
+            lines.append(f"• Current: {curr_ma:+d} mA")
+        if power_w is not None:
+            lines.append(f"• Power: {power_w:.2f} W")
+        if temp_c is not None:
+            lines.append(f"• Temperature: {temp_c:.1f} °C")
+        c_now = info.get("charge_now_mah")
+        c_full = info.get("charge_full_mah")
+        c_des = info.get("charge_design_mah")
+        health = info.get("health_pct")
+        if c_full is not None:
+            cap_line = f"• Capacity: {c_now if c_now is not None else '--'}/{c_full} mAh"
+            if c_des is not None:
+                cap_line += f" (design {c_des} mAh"
+                if health is not None:
+                    cap_line += f", health {health}%"
+                cap_line += ")"
+            lines.append(cap_line)
+        elif health is not None:
+            lines.append(f"• Health: {health}%")
+        if info.get("cycle_count") is not None:
+            lines.append(f"• Cycles: {info['cycle_count']}")
+        if info.get("model_name"):
+            lines.append(f"• Model: {info['model_name']}")
+        if info.get("time_left_sec") is not None:
+            mins = info["time_left_sec"] // 60
+            lines.append(f"• Est. Remaining: {mins // 60}h {mins % 60:02d}m")
+
+        tip_text = "\n".join(lines)
+        self.setToolTip(tip_text)
+        if self._tooltip_visible:
+            global_pos = self.mapToGlobal(QPoint(self.width() // 2, -10))
+            QToolTip.showText(global_pos, tip_text, self)
 
 
 class PhoneStatusPill(QFrame):
@@ -515,12 +824,16 @@ class CommandBarWidget(QWidget):
         self.phone_pill.clicked.connect(self.phone_clicked.emit)
         self.layout.addWidget(self.phone_pill)
 
-        # 8. Interactive In-Call Control Pill (Dynamic Material Icons)
+        # 8. Host Battery & PSU Diagnostic Pill
+        self.sys_battery_pill = SystemBatteryPill(self)
+        self.layout.addWidget(self.sys_battery_pill)
+
+        # 9. Interactive In-Call Control Pill (Dynamic Material Icons)
         self.in_call_pill = InCallControlPill(self)
         self.in_call_pill.action_triggered.connect(self.call_action_triggered.emit)
         self.layout.addWidget(self.in_call_pill)
 
-        # 9. Menu Drawer Button
+        # 10. Menu Drawer Button
         self.btn_menu = QPushButton(self)
         self.btn_menu.setIcon(make_svg_icon("menu", color="#38bdf8", size=22))
         self.btn_menu.setIconSize(QSize(22, 22))
@@ -557,6 +870,10 @@ class CommandBarWidget(QWidget):
             self.phone_pill.reset()
         else:
             self.phone_pill.update_status(signal, battery, is_charging, operator_name, is_roaming)
+
+    def update_system_power(self, info: Optional[dict] = None):
+        """Update host battery & PSU diagnostic pill."""
+        self.sys_battery_pill.update_status(info if info is not None else read_system_power())
 
     def update_call_state(
         self,
