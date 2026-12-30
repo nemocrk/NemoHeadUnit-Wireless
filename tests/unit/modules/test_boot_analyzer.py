@@ -211,3 +211,14 @@ def test_sources_none_and_non_numeric_battery_capacity_are_safe():
     assert rep["sources"] == []
     assert "battery is critically low" not in rep["summary"].lower()
 
+
+def test_bare_call_trace_is_warning_not_critical_panic():
+    ev = _base_evidence(sources=[
+        _src("journal_prev_errors", "dic 30 17:20:27 NemoKarr-PC kernel: Call Trace:\n free_irq+0x16b/0x360"),
+    ])
+    rep = analyze(ev, {"session_id": "s1", "clean_exit": True}, [])
+    assert rep["should_alert"] is True
+    assert rep["status"] == "anomaly"
+    assert rep["findings"][0]["rule_id"] == "kernel_call_trace"
+    assert rep["findings"][0]["severity"] == "warning"
+

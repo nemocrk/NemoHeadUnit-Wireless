@@ -374,6 +374,8 @@ def run(argv: list[str] | None = None):
 
     def _signal_handler(signum, frame):
         nonlocal shutdown_requested, shutdown_reason
+        if shutdown_requested:
+            return
         shutdown_reason = f"signal_{signum}"
         shutdown_requested = True
         raise KeyboardInterrupt

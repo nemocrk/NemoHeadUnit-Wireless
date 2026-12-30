@@ -293,8 +293,15 @@ echo "[nemo-headunit] Starting NemoHeadUnit (backend + Qt6 GUI)..."
 BACKEND_PID=$!
 
 # Ensure backend process and WiFi AP are terminated when launcher exits or crashes
+CLEANING_UP=0
 cleanup() {
-    echo "[nemo-headunit] Shutting down backend (PID: ${BACKEND_PID})..."
+    local sig="${1:-EXIT}"
+    if [ "${CLEANING_UP}" -eq 1 ]; then
+        return
+    fi
+    CLEANING_UP=1
+    trap '' INT TERM HUP EXIT
+    echo "[nemo-headunit] Shutting down backend (PID: ${BACKEND_PID}, reason: ${sig})..."
     kill -TERM "${BACKEND_PID}" 2>/dev/null || true
     wait "${BACKEND_PID}" 2>/dev/null || true
 
@@ -305,8 +312,15 @@ cleanup() {
     if [ -n "${DISPLAY_SERVER_PID}" ]; then
         kill -TERM "${DISPLAY_SERVER_PID}" 2>/dev/null || true
     fi
+
+    if [ "${sig}" = "INT" ] || [ "${sig}" = "TERM" ] || [ "${sig}" = "HUP" ]; then
+        exit 0
+    fi
 }
-trap cleanup EXIT INT TERM HUP
+trap 'cleanup INT' INT
+trap 'cleanup TERM' TERM
+trap 'cleanup HUP' HUP
+trap 'cleanup EXIT' EXIT
 
 # 2. If browser kiosk mode is explicitly requested via --browser, --web, or KIOSK_MODE=browser
 if [[ "$*" == *"--browser"* ]] || [[ "$*" == *"--web"* ]] || [ "${KIOSK_MODE:-qt6}" = "browser" ]; then

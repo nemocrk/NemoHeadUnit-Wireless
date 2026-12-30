@@ -14,7 +14,8 @@ _BENIGN_ACPI_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PANIC_RE = re.compile(r"Kernel panic|Oops:|BUG:|Call Trace:", re.IGNORECASE)
+_PANIC_RE = re.compile(r"Kernel panic|Oops:|BUG:", re.IGNORECASE)
+_CALL_TRACE_RE = re.compile(r"Call Trace:", re.IGNORECASE)
 _THERMAL_RE = re.compile(r"critical temperature reached|THERMTRIP|thermal_zone.*shutting down", re.IGNORECASE)
 _WATCHDOG_RE = re.compile(r"watchdog:.*did not stop|iTCO_wdt.*reset|watchdog timeout", re.IGNORECASE)
 _HW_ERR_RE = re.compile(
@@ -161,6 +162,7 @@ def analyze(evidence: dict, last_session: Optional[dict], recent_boots: list[dic
 
     # 2. Linux panic / Oops / pstore + 3. Windows Event Viewer events
     panic_refs = _collect_text_refs(text_sources, _PANIC_RE)
+    call_trace_refs = _collect_text_refs(text_sources, _CALL_TRACE_RE) if not panic_refs else []
     win_sys = smap.get("win_system_events", {}).get("data")
     win_events = win_sys if isinstance(win_sys, list) else []
     win_app = smap.get("win_app_events", {}).get("data")
@@ -176,6 +178,14 @@ def analyze(evidence: dict, last_session: Optional[dict], recent_boots: list[dic
             "System experienced a fatal kernel crash or Windows stop error during the previous boot.",
             "Export the ZIP bundle and inspect the panic trace / BugCheck code.",
             panic_refs,
+        ))
+    elif call_trace_refs:
+        findings.append(_make_finding(
+            "kernel_call_trace", "kernel", "warning", 0.7,
+            "Kernel Warning / Call Trace",
+            "Kernel logged a non-fatal call trace (e.g., driver warning or module unload) during the previous boot.",
+            "Export the ZIP bundle to inspect the offending driver stack trace if instability occurs.",
+            call_trace_refs,
         ))
 
     # 4. Thermal shutdown
