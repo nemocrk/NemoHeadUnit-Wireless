@@ -102,6 +102,7 @@ HW_FIXES_SRC="${REPO_ROOT}/packaging/hardware_fixes"
 LAUNCHER_SRC="${REPO_ROOT}/packaging"
 
 SERVICES_SRC="${REPO_ROOT}/services/linux/ap_manager_service"
+BOOT_DIAG_SRC="${REPO_ROOT}/services/linux/boot_diag_service"
 
 # ---------------------------------------------------------------------------
 # Step 0 — Read & Increment version
@@ -230,6 +231,10 @@ cp "${SERVICES_SRC}/org.nemo.APManager.service" "${SYSTEMD_STAGE}/"
 sed -i \
     "s|ExecStart=.*ap_manager_service.py|ExecStart=/opt/nemo-headunit/env/bin/python /opt/nemo-headunit/services/linux/ap_manager_service/ap_manager_service.py|" \
     "${SYSTEMD_STAGE}/org.nemo.APManager.service"
+cp "${BOOT_DIAG_SRC}/org.nemo.BootDiag.service" "${SYSTEMD_STAGE}/"
+sed -i \
+    "s|ExecStart=.*boot_diag_service.py|ExecStart=/opt/nemo-headunit/env/bin/python /opt/nemo-headunit/services/linux/boot_diag_service/boot_diag_service.py|" \
+    "${SYSTEMD_STAGE}/org.nemo.BootDiag.service"
 if [ -f "${REPO_ROOT}/packaging/nemo-kiosk.service" ]; then
     cp "${REPO_ROOT}/packaging/nemo-kiosk.service" "${SYSTEMD_STAGE}/"
 fi
@@ -242,6 +247,7 @@ DBUS_STAGE="${STAGE_DIR}/etc/dbus-1/system.d"
 mkdir -p "${DBUS_STAGE}"
 log "  Copying D-Bus policies"
 cp "${SERVICES_SRC}/org.nemo.APManager.conf" "${DBUS_STAGE}/"
+cp "${BOOT_DIAG_SRC}/org.nemo.BootDiag.conf" "${DBUS_STAGE}/"
 cp "${REPO_ROOT}/packaging/org.nemo.bluez.conf" "${DBUS_STAGE}/"
 
 # —— /etc/wireplumber/wireplumber.conf.d/ ——
@@ -256,6 +262,8 @@ mkdir -p "${DBUS_SERVICES_STAGE}"
 log "  Copying D-Bus activation file"
 cp "${SERVICES_SRC}/org.nemo.APManager.dbus-service" \
    "${DBUS_SERVICES_STAGE}/org.nemo.APManager.service"
+cp "${BOOT_DIAG_SRC}/org.nemo.BootDiag.dbus-service" \
+   "${DBUS_SERVICES_STAGE}/org.nemo.BootDiag.service"
 
 # —— /usr/share/polkit-1/actions/ ——
 POLKIT_STAGE="${STAGE_DIR}/usr/share/polkit-1/actions"
@@ -263,6 +271,8 @@ mkdir -p "${POLKIT_STAGE}"
 log "  Copying PolicyKit policy"
 cp "${SERVICES_SRC}/org.nemo.APManager.policy" \
     "${POLKIT_STAGE}/org.nemo.apmanager.policy"
+cp "${BOOT_DIAG_SRC}/org.nemo.BootDiag.policy" \
+    "${POLKIT_STAGE}/org.nemo.bootdiag.policy"
 
 # —— /etc/polkit-1/rules.d/ ——
 POLKIT_RULES_STAGE="${STAGE_DIR}/etc/polkit-1/rules.d"

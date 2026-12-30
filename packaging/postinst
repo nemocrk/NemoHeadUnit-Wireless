@@ -21,6 +21,7 @@ BOOTSTRAP_MICROMAMBA="${APP_DIR}/bootstrap_micromamba.sh"
 MICROMAMBA_BIN="/opt/micromamba/micromamba"
 
 SERVICE_NAME="org.nemo.APManager.service"
+BOOT_DIAG_SERVICE="org.nemo.BootDiag.service"
 GROUP_NAME="ap_manager"
 BLUETOOTH_GROUP_NAME="bluetooth"
 HW_FIX_RUNNER="${APP_DIR}/hardware_fixes/run_hardware_fixes.sh"
@@ -254,6 +255,9 @@ run_postinst() {
     if [ -f "${APP_DIR}/services/linux/ap_manager_service/ap_manager_service.py" ]; then
         chmod 700 "${APP_DIR}/services/linux/ap_manager_service/ap_manager_service.py"
     fi
+    if [ -f "${APP_DIR}/services/linux/boot_diag_service/boot_diag_service.py" ]; then
+        chmod 700 "${APP_DIR}/services/linux/boot_diag_service/boot_diag_service.py"
+    fi
 
     # ------------------------------------------------------------------
     # 5. Reload D-Bus so it picks up the new policy
@@ -275,6 +279,14 @@ run_postinst() {
     log "Starting/Restarting ${SERVICE_NAME}"
     systemctl restart "${SERVICE_NAME}" || {
         log "WARNING: service failed to start/restart — check: journalctl -u ${SERVICE_NAME} -n 50"
+    }
+
+    log "Enabling ${BOOT_DIAG_SERVICE}"
+    systemctl enable "${BOOT_DIAG_SERVICE}"
+
+    log "Starting/Restarting ${BOOT_DIAG_SERVICE}"
+    systemctl restart "${BOOT_DIAG_SERVICE}" || {
+        log "WARNING: service failed to start/restart — check: journalctl -u ${BOOT_DIAG_SERVICE} -n 50"
     }
 
     # ------------------------------------------------------------------
@@ -450,6 +462,7 @@ if [ $# -gt 0 ]; then
         upgrade)
             log "Upgrade detected — restarting ${SERVICE_NAME}"
             systemctl restart "${SERVICE_NAME}" || true
+            systemctl restart "${BOOT_DIAG_SERVICE}" || true
             ;;
         abort-upgrade|abort-install|abort-remove)
             log "Aborting installation / upgrade. No cleanup performed."

@@ -34,6 +34,7 @@ It replaces monolithic head unit applications with an asynchronous, process-isol
 - [Production Automotive Deployment](#production-automotive-deployment)
   - [Linux Systemd Kiosk Service](#linux-systemd-kiosk-service)
   - [Linux APManager D-Bus Daemon](#linux-apmanager-d-bus-daemon)
+  - [Startup Boot & Crash Diagnostics (`org.nemo.BootDiag`)](#startup-boot--crash-diagnostics-orgnemobootdiag)
   - [Automated Distribution Scripts](#automated-distribution-scripts)
 - [Testing & Quality Assurance](#testing--quality-assurance)
 - [License](#license)
@@ -101,7 +102,7 @@ Priority 5: qt6_gui, diagnostic
 | **`channel_manager`** | 3 | Protocol Channels | AA Channel Multiplexer: Control, Video, Audio (Media/Speech/System), Mic, Input, Sensors. |
 | **`media_server`** | 4 | Media Decoding | H.264 NAL parsing, SHM video frame writer, WebCodecs frame broadcaster. |
 | **`qt6_gui`** | 5 | Native UI | Hardware-accelerated `QOpenGLWidget`, sliding drawer cards, `QAudioSink`. |
-| **`diagnostic`** | 5 | System Health | Real-time message bus tracing, latency counters, memory profiling. |
+| **`diagnostic`** | 5 | System Health | Real-time message bus tracing, latency counters, memory profiling, startup boot/crash diagnostics (`/api/diagnostic/boot/*`). |
 
 ---
 
@@ -244,7 +245,7 @@ NemoHeadUnit-Wireless/
 │   └── js/                   # WebCodecs video decoder & audio player
 │
 ├── packaging/                # Debian/Arch Linux packaging & systemd service units
-├── services/                 # Platform services (Linux APManager D-Bus daemon)
+├── services/                 # Platform services (Linux APManager & BootDiag D-Bus daemons)
 ├── scripts/                  # Distribution tools, kiosk launchers, hardware diagnostics
 ├── tests/                    # Comprehensive unit, integration, and e2e test suite
 └── docs/                     # Architecture guides, UI design systems, roadmaps
@@ -317,6 +318,21 @@ To manage WiFi SoftAP interfaces without granting root permissions to the main a
 ```bash
 # Run installer (sets up D-Bus policies and polkit rules)
 sudo bash services/linux/ap_manager_service/install.sh
+```
+
+### Startup Boot & Crash Diagnostics (`org.nemo.BootDiag`)
+
+The `diagnostic` module includes an automated **Startup Boot & Crash Diagnostic** pipeline (`backend/modules/diagnostic/boot/`) that tracks clean vs. unclean shutdowns via a boot sentinel, collects OS/firmware/kernel crash evidence (journald, `pstore`, thermal/OOM/watchdog signals, and Windows event/WER logs), classifies root causes offline, and surfaces findings in the UI Diagnostics drawer plus a non-blocking crash-alert modal with countdown/pause and evidence ZIP export:
+
+- `GET /api/diagnostic/boot/report` — Latest boot health report (`healthy`, `warning`, or `critical`), findings, and modal suppression state.
+- `POST /api/diagnostic/boot/dismiss` — Dismiss the current boot report / suppress the modal for the current boot ID.
+- `POST /api/diagnostic/boot/rescan` — Re-run evidence collection and deterministic rule analysis on demand.
+- `GET /api/diagnostic/boot/export.zip` — Download a redacted diagnostic evidence bundle (`.zip`) for offline debugging.
+
+On Linux, privileged read-only collection (full `journalctl`, `/sys/fs/pstore`, `dmesg`, ACPI/UEFI tables) is handled by the `org.nemo.BootDiag` system D-Bus daemon (automatically installed by `.deb`/Arch packages, or manually):
+
+```bash
+sudo bash services/linux/boot_diag_service/install.sh
 ```
 
 ### Automated Distribution Scripts

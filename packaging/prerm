@@ -11,6 +11,7 @@
 set -euo pipefail
 
 SERVICE_NAME="org.nemo.APManager.service"
+BOOT_DIAG_SERVICE="org.nemo.BootDiag.service"
 GROUP_NAME="ap_manager"
 BLUETOOTH_GROUP_NAME="bluetooth"
 APP_DIR="/opt/nemo-headunit"
@@ -22,6 +23,10 @@ run_prerm() {
     log "Stopping and disabling ${SERVICE_NAME}"
     systemctl stop    "${SERVICE_NAME}" 2>/dev/null || true
     systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
+
+    log "Stopping and disabling ${BOOT_DIAG_SERVICE}"
+    systemctl stop    "${BOOT_DIAG_SERVICE}" 2>/dev/null || true
+    systemctl disable "${BOOT_DIAG_SERVICE}" 2>/dev/null || true
 
     log "Cleaning up system resources"
     if getent group "${GROUP_NAME}" &>/dev/null; then
@@ -59,6 +64,8 @@ pre_remove() {
 pre_upgrade() {
     log "Upgrade: stopping ${SERVICE_NAME} before replacement"
     systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
+    log "Upgrade: stopping ${BOOT_DIAG_SERVICE} before replacement"
+    systemctl stop "${BOOT_DIAG_SERVICE}" 2>/dev/null || true
 }
 
 if [ $# -gt 0 ]; then
