@@ -1,0 +1,295 @@
+import json
+import struct
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from backend.modules.diagnostic.boot.collectors import (
+    MAX_BERT_BYTES,
+    MAX_PSTORE_FILES,
+    MAX_SOURCE_BYTES,
+    collect_evidence,
+    infer_linux_clean_shutdown,
+    infer_windows_clean_shutdown,
+    parse_acpi_bert_header,
+    parse_windows_events_xml,
+)
+
+pytestmark = pytest.mark.unit
+
+
+def test_parse_acpi_bert_header_distinguishes_stub_vs_populated():
+    stub = b"BERT" + struct.pack("<I", 48) + b"\x01" * 28 + struct.pack("<I", 0) + struct.pack("<Q", 0)
+    parsed_stub = parse_acpi_bert_header(stub)
+    assert parsed_stub["signature"] == "BERT"
+    assert parsed_stub["raw_data_length"] == 0
+
+    real = b"BERT" + struct.pack("<I", 48) + b"\x01" * 28 + struct.pack("<I", 128) + struct.pack("<Q", 0x12345678)
+    parsed_real = parse_acpi_bert_header(real)
+    assert parsed_real["raw_data_length"] == 128
+    assert parsed_real["region_address"] == 0x12345678
+
+    short = parse_acpi_bert_header(b"BERT\x00")
+    assert short["signature"] == ""
+    assert short["raw_data_length"] == 0
+
+
+def test_infer_linux_clean_shutdown():
+    assert infer_linux_clean_shutdown("", "", volatile_journal=True) is None
+    assert infer_linux_clean_shutdown("Reached target Power-Off.", "", volatile_journal=False) is True
+    assert infer_linux_clean_shutdown("systemd[1]: Starting foo", "", volatile_journal=False) is False
+    assert infer_linux_clean_shutdown("", "shutdown system down  6.6", volatile_journal=True) is True
+
+
+def test_parse_windows_events_xml_and_clean_inference():
+    xml = """<Events>
+      <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+        <System>
+          <Provider Name="Microsoft-Windows-Kernel-Power"/>
+          <EventID>41</EventID>
+          <TimeCreated SystemTime="2026-12-30T10:00:00Z"/>
+        </System>
+        <EventData><Data Name="BugcheckCode">159</Data></EventData>
+      </Event>
+      <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+        <System>
+          <Provider Name="User32"/>
+          <EventID>1074</EventID>
+          <TimeCreated SystemTime="2026-12-30T09:00:00Z"/>
+        </System>
+        <EventData></EventData>
+      </Event>
+    </Events>"""
+    events = parse_windows_events_xml(xml)
+    assert len(events) == 2
+    assert events[0]["id"] == 41
+    assert events[0]["data"]["BugcheckCode"] == "159"
+    assert infer_windows_clean_shutdown(events) is False
+    assert infer_windows_clean_shutdown([events[1]]) is True
+    assert infer_windows_clean_shutdown([]) is None
+    assert parse_windows_events_xml("") == []
+    assert parse_windows_events_xml("<not-valid-xml") == []
+
+
+def test_linux_collect_falls_back_when_dbus_helper_unavailable():
+    with patch("sys.platform", "linux"), \
+         patch("backend.modules.diagnostic.boot.collectors._call_linux_dbus_helper", return_value=None), \
+         patch("backend.modules.diagnostic.boot.collectors._collect_linux_local", return_value={"platform": "linux", "privileged_helper_used": False, "sources": []}):
+        ev = collect_evidence(use_privileged_helper=True)
+        assert ev["privileged_helper_used"] is False
+
+
+def test_linux_collect_uses_dbus_helper_when_available():
+    expected = {"platform": "linux", "privileged_helper_used": True, "sources": []}
+    with patch("sys.platform", "linux"), \
+         patch("backend.modules.diagnostic.boot.collectors._call_linux_dbus_helper", return_value=expected) as mock_helper, \
+         patch("backend.modules.diagnostic.boot.collectors._collect_linux_local") as mock_local:
+        ev = collect_evidence(use_privileged_helper=True)
+        assert ev is expected
+        mock_helper.assert_called_once()
+        mock_local.assert_not_called()
+
+    with patch("sys.platform", "linux"), \
+         patch("backend.modules.diagnostic.boot.collectors._call_linux_dbus_helper") as mock_helper, \
+         patch("backend.modules.diagnostic.boot.collectors._collect_linux_local", return_value={"platform": "linux", "privileged_helper_used": False, "sources": []}):
+        ev = collect_evidence(use_privileged_helper=False)
+        assert ev["privileged_helper_used"] is False
+        mock_helper.assert_not_called()
+
+
+def test_call_linux_dbus_helper_success_and_error(monkeypatch):
+    from backend.modules.diagnostic.boot import collectors
+
+    mock_proxy = MagicMock()
+    mock_proxy.CollectBootEvidence.return_value = json.dumps({"platform": "linux", "boot_id": "b1", "sources": []})
+    mock_bus = MagicMock()
+    mock_bus.get_object.return_value = object()
+    mock_dbus = SimpleNamespace(
+        SystemBus=MagicMock(return_value=mock_bus),
+        Interface=MagicMock(return_value=mock_proxy),
+    )
+
+    monkeypatch.delenv("DBUS_SYSTEM_BUS_ADDRESS", raising=False)
+    with patch.dict(sys.modules, {"dbus": mock_dbus}):
+        res = collectors._call_linux_dbus_helper()
+        assert res is not None
+        assert res["privileged_helper_used"] is True
+        assert res["boot_id"] == "b1"
+        mock_proxy.CollectBootEvidence.assert_called_once_with(timeout=5.0)
+
+        mock_proxy.CollectBootEvidence.side_effect = RuntimeError("dbus timeout")
+        assert collectors._call_linux_dbus_helper() is None
+
+
+def test_truncate_text_caps_at_max_source_bytes():
+    from backend.modules.diagnostic.boot.collectors import _truncate_text
+
+    small = "hello"
+    txt, sz, trunc = _truncate_text(small)
+    assert txt == small
+    assert sz == 5
+    assert trunc is False
+
+    big = "a" * (MAX_SOURCE_BYTES + 500)
+    txt2, sz2, trunc2 = _truncate_text(big)
+    assert len(txt2.encode("utf-8")) == MAX_SOURCE_BYTES
+    assert sz2 == MAX_SOURCE_BYTES + 500
+    assert trunc2 is True
+
+
+def test_collect_windows_local_collects_and_filters(tmp_path, monkeypatch):
+    from backend.modules.diagnostic.boot import collectors
+
+    sys_root = tmp_path / "Windows"
+    minidump = sys_root / "Minidump"
+    minidump.mkdir(parents=True)
+    (sys_root / "MEMORY.DMP").write_bytes(b"dump")
+    (minidump / "01.dmp").write_bytes(b"mini")
+    monkeypatch.setenv("SystemRoot", str(sys_root))
+
+    ps_json = json.dumps({
+        "boot_id": "2026-12-30T10:00:00Z",
+        "sys_vendor": "HP",
+        "product_name": "Omni 10",
+        "bios_version": "F.10",
+        "bios_date": "2014-01-01",
+    })
+    sys_xml = """<Events>
+      <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+        <System><Provider Name="User32"/><EventID>1074</EventID><TimeCreated SystemTime="2026-12-30T09:00:00Z"/></System>
+        <EventData></EventData>
+      </Event>
+    </Events>"""
+    app_xml = """<Events>
+      <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+        <System><Provider Name="Application Error"/><EventID>1000</EventID><TimeCreated SystemTime="2026-12-30T09:30:00Z"/></System>
+        <EventData><Data>python.exe</Data></EventData>
+      </Event>
+      <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+        <System><Provider Name="Application Error"/><EventID>1000</EventID><TimeCreated SystemTime="2026-12-30T09:31:00Z"/></System>
+        <EventData><Data>other.exe</Data></EventData>
+      </Event>
+    </Events>"""
+
+    def fake_run(cmd, timeout=10.0):
+        if cmd[0] == "powershell":
+            return 0, ps_json, ""
+        if cmd[0] == "wevtutil" and cmd[2] == "System":
+            return 0, sys_xml, ""
+        if cmd[0] == "wevtutil" and cmd[2] == "Application":
+            return 0, app_xml, ""
+        return 1, "", "unexpected"
+
+    with patch("sys.platform", "win32"), \
+         patch("backend.modules.diagnostic.boot.collectors._run_cmd", side_effect=fake_run), \
+         patch("backend.modules.diagnostic.boot.collectors._read_power_windows", return_value={"has_battery": True, "capacity": 85, "status": "Charging", "ac_online": True}):
+        ev = collect_evidence()
+
+    assert ev["platform"] == "win32"
+    assert ev["boot_id"] == "2026-12-30T10:00:00Z"
+    assert ev["os_clean_shutdown"] is True
+    assert ev["dmi_bios"]["product_name"] == "Omni 10"
+    smap = {s["name"]: s for s in ev["sources"]}
+    assert len(smap["win_app_events"]["data"]) == 1
+    assert len(smap["win_minidumps_meta"]["data"]) == 2
+
+
+def test_collect_linux_local_caps_and_analyzer_compatibility(tmp_path):
+    from backend.modules.diagnostic.boot import collectors
+    from backend.modules.diagnostic.boot.analyzer import analyze
+
+    # Build a fake sysfs/proc/var tree inside tmp_path
+    boot_id_file = tmp_path / "boot_id"
+    boot_id_file.write_text("boot-cur-123\n", encoding="utf-8")
+
+    pstore_dir = tmp_path / "pstore"
+    pstore_dir.mkdir()
+    for i in range(MAX_PSTORE_FILES + 3):
+        f = pstore_dir / f"dmesg-ramoops-{i:02d}"
+        f.write_bytes(b"Oops: line\n" * 5)
+
+    bert_file = tmp_path / "BERT"
+    bert_payload = b"BERT" + struct.pack("<I", 48) + b"\x01" * 28 + struct.pack("<I", 128) + struct.pack("<Q", 0x1000) + (b"\xAA" * (MAX_BERT_BYTES + 100))
+    bert_file.write_bytes(bert_payload)
+
+    efi_dir = tmp_path / "efivars"
+    efi_dir.mkdir()
+    (efi_dir / "dump-type0-1").write_bytes(b"efi")
+
+    dmi_dir = tmp_path / "dmi"
+    dmi_dir.mkdir()
+    (dmi_dir / "sys_vendor").write_text("Hewlett-Packard\n", encoding="utf-8")
+    (dmi_dir / "product_name").write_text("HP Omni 10\n", encoding="utf-8")
+
+    ps_dir = tmp_path / "power_supply"
+    ac_dir = ps_dir / "AC"
+    bat_dir = ps_dir / "BAT0"
+    ac_dir.mkdir(parents=True)
+    bat_dir.mkdir(parents=True)
+    (ac_dir / "type").write_text("Mains\n", encoding="utf-8")
+    (ac_dir / "online").write_text("1\n", encoding="utf-8")
+    (bat_dir / "type").write_text("Battery\n", encoding="utf-8")
+    (bat_dir / "present").write_text("1\n", encoding="utf-8")
+    (bat_dir / "capacity").write_text("72\n", encoding="utf-8")
+    (bat_dir / "status").write_text("Charging\n", encoding="utf-8")
+
+    journal_dir = tmp_path / "journal"
+    journal_dir.mkdir()
+
+    def map_path(p: Path) -> Path:
+        s = str(p)
+        mapping = {
+            "/proc/sys/kernel/random/boot_id": boot_id_file,
+            "/var/log/journal": journal_dir,
+            "/sys/fs/pstore": pstore_dir,
+            "/sys/firmware/acpi/tables/BERT": bert_file,
+            "/sys/firmware/efi/efivars": efi_dir,
+            "/sys/class/power_supply": ps_dir,
+            "/sys/class/dmi/id": dmi_dir,
+            "/var/lib/systemd/coredump": tmp_path / "nocoredump",
+        }
+        if s in mapping:
+            return mapping[s]
+        return p
+
+    orig_path = collectors.Path
+
+    def fake_path(arg):
+        return map_path(orig_path(arg))
+
+    def fake_run(cmd, timeout=10.0):
+        if cmd[:2] == ["journalctl", "--list-boots"]:
+            return 0, json.dumps([{"boot_id": "boot-prev-1"}, {"boot_id": "boot-cur-123"}]), ""
+        if cmd[0] == "last":
+            return 0, "reboot   system boot  6.6\n", ""
+        if cmd[:4] == ["journalctl", "-b", "-1", "-p"]:
+            return 0, "Kernel panic - not syncing\n", ""
+        if cmd[:3] == ["journalctl", "-b", "-1"]:
+            return 0, "systemd[1]: Started foo\n", ""
+        if cmd[:4] == ["journalctl", "-b", "0", "-k"]:
+            return 0, "", ""
+        return 1, "", "not available"
+
+    with patch.object(collectors, "Path", side_effect=fake_path), \
+         patch.object(collectors, "_run_cmd", side_effect=fake_run), \
+         patch("shutil.which", return_value=None):
+        ev = collectors._collect_linux_local()
+
+    assert ev["boot_id"] == "boot-cur-123"
+    assert ev["previous_boot_id"] == "boot-prev-1"
+    assert ev["os_clean_shutdown"] is False
+    assert ev["power_snapshot"]["ac_online"] is True
+    assert ev["power_snapshot"]["capacity"] == 72
+
+    smap = {s["name"]: s for s in ev["sources"]}
+    assert len(smap["pstore"]["data"]) == MAX_PSTORE_FILES
+    assert smap["acpi_bert"]["byte_size"] == MAX_BERT_BYTES
+    assert smap["acpi_bert"]["data"]["raw_data_length"] == 128
+
+    report = analyze(ev, {"session_id": "s1", "clean_exit": True}, [])
+    assert report["status"] == "unclean_os"
+    assert report["should_alert"] is True
+
