@@ -62,7 +62,15 @@ def _source(
 def _run_cmd(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=flags)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=flags,
+        )
         return res.returncode, res.stdout, res.stderr
     except FileNotFoundError:
         return 127, "", f"command not found: {cmd[0]}"
@@ -70,6 +78,8 @@ def _run_cmd(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
         return 124, "", f"timeout after {timeout}s"
     except PermissionError as exc:
         return 13, "", str(exc)
+    except UnicodeDecodeError as exc:
+        return 1, "", str(exc)
     except OSError as exc:
         return 1, "", str(exc)
 
@@ -156,16 +166,25 @@ def parse_windows_events_xml(xml_text: str) -> list[dict]:
 
 
 def infer_windows_clean_shutdown(events: list[dict]) -> Optional[bool]:
-    """Infer whether the previous Windows boot ended cleanly from System event IDs."""
+    """Infer whether the previous Windows boot ended cleanly from newest-first System events."""
     if not events:
         return None
+    seen_current_boot_start = False
     for ev in events:
-        eid = int(ev.get("id", -1))
-        if eid in (41, 6008, 1001):
+        try:
+            eid = int(ev.get("id", -1))
+        except (TypeError, ValueError):
+            continue
+        provider = str(ev.get("provider", ""))
+        if eid in (41, 6008) or (eid == 1001 and "WER" in provider):
             return False
-    for ev in events:
-        if int(ev.get("id", -1)) in (1074, 6006):
+        if eid in (1074, 6006):
             return True
+        if eid == 6005:
+            if not seen_current_boot_start:
+                seen_current_boot_start = True
+                continue
+            break
     return None
 
 
@@ -222,6 +241,7 @@ def _read_power_linux() -> dict:
             if pres in ("", "1"):
                 bats.append(entry)
     if mains:
+        # Intentionally deprioritize ADP1 (matches command_bar.py): HP Omni 10 ACPI ADP1 stays stuck online when AVBL=0.
         mains.sort(key=lambda item: (item[0] == "ADP1", item[0]))
         if mains[0][1] in (0, 1):
             info["ac_online"] = mains[0][1] == 1
@@ -285,11 +305,20 @@ def _collect_linux_local() -> dict:
     else:
         for fallback in (Path("/var/log/kern.log.1"), Path("/var/log/syslog.1")):
             if fallback.exists():
-                fst, ftxt = _read_text_file(fallback)
-                if fst == "ok":
-                    txt, sz, trunc = _truncate_text(ftxt)
-                    sources.append(_source("syslog_fallback", "ok", txt, truncated=trunc, note=str(fallback), byte_size=sz))
-                    break
+                try:
+                    with open(fallback, "rb") as fh:
+                        fh.seek(0, os.SEEK_END)
+                        size = fh.tell()
+                        truncated = size > MAX_SOURCE_BYTES
+                        fh.seek(max(0, size - MAX_SOURCE_BYTES))
+                        raw = fh.read(MAX_SOURCE_BYTES)
+                    txt = raw.decode("utf-8", errors="replace").strip()
+                    sources.append(_source("syslog_fallback", "ok", txt, truncated=truncated, note=str(fallback), byte_size=size))
+                except PermissionError:
+                    sources.append(_source("syslog_fallback", "permission_denied", None, note=str(fallback)))
+                except OSError as exc:
+                    sources.append(_source("syslog_fallback", "error", None, note=f"{fallback}: {exc}"))
+                break
 
     rc, kout, kerr = _run_cmd(["journalctl", "-b", "0", "-k", "-p", "0..4", "--no-pager", "-n", "500"])
     if rc != 0:
@@ -312,18 +341,38 @@ def _collect_linux_local() -> dict:
             )[:MAX_PSTORE_FILES]
             payload: Optional[dict[str, str]] = {}
             total_sz = 0
+            pstore_truncated = False
             for entry in entries:
+                remaining = MAX_SOURCE_BYTES - total_sz
+                if remaining <= 0:
+                    pstore_truncated = True
+                    break
                 try:
-                    raw = entry.read_bytes()[:MAX_SOURCE_BYTES]
-                    assert payload is not None
-                    payload[entry.name] = raw.decode("utf-8", errors="replace")
-                    total_sz += len(raw)
+                    with open(entry, "rb") as fh:
+                        raw = fh.read(remaining + 1)
                 except PermissionError:
                     sources.append(_source("pstore", "permission_denied", None, note=f"Cannot read {entry.name}"))
                     payload = None
                     break
+                if len(raw) > remaining:
+                    raw = raw[:remaining]
+                    pstore_truncated = True
+                assert payload is not None
+                payload[entry.name] = raw.decode("utf-8", errors="replace")
+                total_sz += len(raw)
+                if pstore_truncated:
+                    break
             if payload is not None:
-                sources.append(_source("pstore", "ok", payload, content_type="json", byte_size=total_sz))
+                sources.append(
+                    _source(
+                        "pstore",
+                        "ok",
+                        payload,
+                        content_type="json",
+                        truncated=pstore_truncated,
+                        byte_size=total_sz,
+                    )
+                )
         except PermissionError:
             sources.append(_source("pstore", "permission_denied", None, note="Requires root to list /sys/fs/pstore"))
     else:
@@ -333,10 +382,23 @@ def _collect_linux_local() -> dict:
     bert_path = Path("/sys/firmware/acpi/tables/BERT")
     if bert_path.exists():
         try:
-            raw = bert_path.read_bytes()[:MAX_BERT_BYTES]
+            with open(bert_path, "rb") as fh:
+                raw = fh.read(MAX_BERT_BYTES + 1)
+            bert_truncated = len(raw) > MAX_BERT_BYTES
+            if bert_truncated:
+                raw = raw[:MAX_BERT_BYTES]
             header = parse_acpi_bert_header(raw)
             header["raw_b64"] = base64.b64encode(raw).decode("ascii")
-            sources.append(_source("acpi_bert", "ok", header, content_type="json", byte_size=len(raw)))
+            sources.append(
+                _source(
+                    "acpi_bert",
+                    "ok",
+                    header,
+                    content_type="json",
+                    truncated=bert_truncated,
+                    byte_size=len(raw),
+                )
+            )
         except PermissionError:
             sources.append(_source("acpi_bert", "permission_denied", None, note="Requires root to read ACPI BERT"))
         except OSError as exc:

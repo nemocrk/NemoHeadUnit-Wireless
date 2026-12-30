@@ -286,10 +286,124 @@ def test_collect_linux_local_caps_and_analyzer_compatibility(tmp_path):
 
     smap = {s["name"]: s for s in ev["sources"]}
     assert len(smap["pstore"]["data"]) == MAX_PSTORE_FILES
+    assert smap["pstore"]["truncated"] is False
     assert smap["acpi_bert"]["byte_size"] == MAX_BERT_BYTES
+    assert smap["acpi_bert"]["truncated"] is True
     assert smap["acpi_bert"]["data"]["raw_data_length"] == 128
 
     report = analyze(ev, {"session_id": "s1", "clean_exit": True}, [])
     assert report["status"] == "unclean_os"
     assert report["should_alert"] is True
+
+
+def test_run_cmd_encoding_and_unicode_decode_error():
+    from backend.modules.diagnostic.boot import collectors
+
+    ok_res = MagicMock(returncode=0, stdout="ok", stderr="")
+    with patch("backend.modules.diagnostic.boot.collectors.subprocess.run", return_value=ok_res) as mock_run:
+        rc, out, err = collectors._run_cmd(["echo", "hi"])
+        assert (rc, out, err) == (0, "ok", "")
+        kwargs = mock_run.call_args.kwargs
+        assert kwargs["encoding"] == "utf-8"
+        assert kwargs["errors"] == "replace"
+
+    with patch(
+        "backend.modules.diagnostic.boot.collectors.subprocess.run",
+        side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    ):
+        rc, out, err = collectors._run_cmd(["bad-encoding"])
+        assert rc == 1
+        assert out == ""
+        assert "invalid start byte" in err
+
+
+def test_infer_windows_clean_shutdown_recent_boot_window_and_wer():
+    # (a) Old Event 41 behind a newer clean 1074/6006 (newest-first, with current boot 6005 at top) -> True
+    events_clean_after_old_crash = [
+        {"id": 6005, "provider": "EventLog"},
+        {"id": 6006, "provider": "EventLog"},
+        {"id": 1074, "provider": "User32"},
+        {"id": 6005, "provider": "EventLog"},
+        {"id": 41, "provider": "Microsoft-Windows-Kernel-Power"},
+    ]
+    assert infer_windows_clean_shutdown(events_clean_after_old_crash) is True
+
+    # Old Event 41 behind previous boot's 6005 without 1074/6006 -> stops at previous 6005, returns None
+    events_stopped_at_prev_boot = [
+        {"id": 6005, "provider": "EventLog"},
+        {"id": 6005, "provider": "EventLog"},
+        {"id": 41, "provider": "Microsoft-Windows-Kernel-Power"},
+    ]
+    assert infer_windows_clean_shutdown(events_stopped_at_prev_boot) is None
+
+    # (b) Non-WER Event 1001 ignored, while WER Event 1001 returns False
+    events_non_wer_1001 = [
+        {"id": 6005, "provider": "EventLog"},
+        {"id": 1001, "provider": "Microsoft-Windows-Dhcp-Client"},
+        {"id": 1074, "provider": "User32"},
+    ]
+    assert infer_windows_clean_shutdown(events_non_wer_1001) is True
+
+    events_wer_1001 = [
+        {"id": 6005, "provider": "EventLog"},
+        {"id": 1001, "provider": "Microsoft-Windows-WER-SystemErrorReporting"},
+        {"id": 1074, "provider": "User32"},
+    ]
+    assert infer_windows_clean_shutdown(events_wer_1001) is False
+
+
+def test_linux_bounded_pstore_and_syslog_fallback_caps(tmp_path):
+    from backend.modules.diagnostic.boot import collectors
+
+    boot_id_file = tmp_path / "boot_id"
+    boot_id_file.write_text("boot-cap-1\n", encoding="utf-8")
+
+    # 3 pstore files exceeding combined MAX_SOURCE_BYTES
+    pstore_dir = tmp_path / "pstore"
+    pstore_dir.mkdir()
+    half_plus = (MAX_SOURCE_BYTES // 2) + 1024
+    for i in range(3):
+        f = pstore_dir / f"dmesg-ramoops-{i:02d}"
+        f.write_bytes((f"{i}".encode("ascii")) * half_plus)
+
+    # Large syslog_fallback (> MAX_SOURCE_BYTES) with volatile journal
+    syslog_file = tmp_path / "syslog.1"
+    prefix = b"OLD_LINE\n" * 100
+    tail_marker = b"TAIL_END_MARKER\n"
+    syslog_file.write_bytes(prefix + (b"X" * (MAX_SOURCE_BYTES + 1000)) + tail_marker)
+
+    missing = tmp_path / "missing"
+    orig_path = collectors.Path
+
+    def fake_path(arg):
+        s = str(arg)
+        mapping = {
+            "/proc/sys/kernel/random/boot_id": boot_id_file,
+            "/var/log/journal": missing,
+            "/var/log/kern.log.1": missing,
+            "/var/log/syslog.1": syslog_file,
+            "/sys/fs/pstore": pstore_dir,
+            "/sys/firmware/acpi/tables/BERT": missing,
+            "/sys/firmware/efi/efivars": missing,
+            "/sys/class/power_supply": missing,
+            "/sys/class/dmi/id": missing,
+            "/var/lib/systemd/coredump": missing,
+        }
+        return mapping.get(s, orig_path(arg))
+
+    with patch.object(collectors, "Path", side_effect=fake_path), \
+         patch.object(collectors, "_run_cmd", return_value=(1, "", "unavailable")), \
+         patch("shutil.which", return_value=None):
+        ev = collectors._collect_linux_local()
+
+    smap = {s["name"]: s for s in ev["sources"]}
+    assert smap["pstore"]["truncated"] is True
+    assert smap["pstore"]["byte_size"] == MAX_SOURCE_BYTES
+    assert len(smap["pstore"]["data"]) == 2
+
+    assert smap["syslog_fallback"]["truncated"] is True
+    assert smap["syslog_fallback"]["byte_size"] == syslog_file.stat().st_size
+    assert "TAIL_END_MARKER" in smap["syslog_fallback"]["data"]
+    assert "OLD_LINE" not in smap["syslog_fallback"]["data"]
+
 
