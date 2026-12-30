@@ -556,6 +556,7 @@ class BaseBackendModule(ABC):
             try:
                 signal.signal(signal.SIGINT, _signal_handler)
                 signal.signal(signal.SIGTERM, _signal_handler)
+                sys._nemo_signal_handler = _signal_handler
             except (ValueError, AttributeError):
                 pass
 

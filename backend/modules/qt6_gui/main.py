@@ -441,6 +441,15 @@ class Qt6GuiModule(BaseBackendModule):
 
             self.log.info("⏱ [Boot Trace 1.5] Calling QApplication(sys.argv)...")
             self.app = QApplication(sys.argv)
+            # Qt6 EGLFS QFbVtHandler overwrites SIGINT/SIGTERM with a C handler that calls _exit(1).
+            _saved_sig_handler = getattr(sys, "_nemo_signal_handler", None)
+            if _saved_sig_handler is not None:
+                import signal
+                try:
+                    signal.signal(signal.SIGINT, _saved_sig_handler)
+                    signal.signal(signal.SIGTERM, _saved_sig_handler)
+                except (ValueError, AttributeError):
+                    pass
             self.log.info("⏱ [Boot Trace 1.6] QApplication instance created successfully.")
             try:
                 import gi
